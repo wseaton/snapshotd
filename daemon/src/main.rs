@@ -7,6 +7,8 @@ mod cuda;
 mod cuinterpose;
 #[cfg(any(test, feature = "nixl"))]
 mod encrypt;
+#[cfg(any(test, feature = "nixl"))]
+mod ib;
 mod image;
 mod inject;
 #[cfg(any(test, feature = "nixl"))]

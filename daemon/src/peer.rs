@@ -79,8 +79,28 @@ pub struct Args {
     /// The node this daemon runs on.
     #[arg(long, env = "SNAPSHOTD_NODE_NAME")]
     node_name: Option<String>,
+    /// Auto-select active InfiniBand HCA ports (plus pod netdevs for TCP
+    /// fallback) in `UCX_NET_DEVICES` when that variable is unset.
+    #[arg(
+        long,
+        env = "SNAPSHOTD_AUTO_IB_DEVICES",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    auto_ib_devices: bool,
     #[command(flatten)]
     pool: Pool,
+}
+
+/// Auto-configure `UCX_NET_DEVICES` for peer transfers when enabled.
+///
+/// # Safety
+/// Must be called on the main thread before spawning worker threads.
+pub unsafe fn configure_ucx_devices(args: &Args) {
+    if args.peers.is_some() {
+        // SAFETY: caller guarantees single-threaded startup before worker threads exist.
+        unsafe { crate::ib::configure_ucx_net_devices(args.auto_ib_devices) };
+    }
 }
 
 /// This node's value for each of `levels`, read from its labels.
@@ -152,7 +172,7 @@ impl Peers {
             place,
             classes,
             environment,
-            transfers: Lanes::start(lanes, move |lane| {
+            transfers: Lanes::start_warm(lanes, move |lane| {
                 Endpoint::new(&format!("{agent}-{lane}"), pool, true)
             })?,
             turns: Arc::new(Semaphore::new(lanes)),

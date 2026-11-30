@@ -22,8 +22,6 @@ spec:
                   fieldPath: spec.nodeName
             - name: HOME
               value: /tmp
-            - name: UCX_TLS
-              value: tcp,cuda_copy
           resources:
             requests:
               cpu: "1"
