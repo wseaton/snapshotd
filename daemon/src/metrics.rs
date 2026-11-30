@@ -1,19 +1,4 @@
-//! What the daemon has done and what its stores hold, for Prometheus.
-//!
-//! ```text
-//! snapshotd_pods_total{namespace, workload, how}       pods brought to serving
-//! snapshotd_pod_failures_total{namespace, workload}    attempts that ended in an error
-//! snapshotd_condemned_images_total{namespace, workload}   checkpoints removed after pods failed them in a row
-//! snapshotd_abandoned_revisions_total{namespace, workload} revisions whose captures stopped after a recapture was condemned
-//! snapshotd_step_seconds{step}                         cold_boot, checkpoint, restore, pull
-//! snapshotd_store_bytes{class, namespace, workload}    as of the last look at the stores
-//! snapshotd_store_revisions{class, namespace, workload}
-//! snapshotd_store_free_bytes{class}
-//! snapshotd_swept_revisions_total{class}               removed for being unused
-//! snapshotd_swept_bytes_total{class}
-//! snapshotd_timeslice_operations_total{action, outcome}
-//! snapshotd_timeslice_operation_seconds{action}
-//! ```
+//! Prometheus metrics for daemon operations, store usage, and time-slicing.
 use std::convert::Infallible;
 use std::fmt::Write;
 use std::net::SocketAddr;

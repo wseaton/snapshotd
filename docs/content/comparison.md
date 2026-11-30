@@ -53,8 +53,9 @@ Notes on the rows:
 
 - **Weights.** Dynamo's PageBroker path (its default) needs a newer driver than 580, so every
   measured Dynamo number uses the path where CRIU dumps GPU memory. With our vLLM patches its
-  checkpoint is 73 GB and CUDA restore 11.3 s, against 7.3 s here. gpt-oss-120b cannot release
-  its weights yet, so its checkpoints are 100 to 108 GB.
+  checkpoint is 73 GB and CUDA restore 11.3 s, against 7.3 s here. The older gpt-oss-120b runs
+  kept weights in the checkpoint (100 to 108 GB); on current vLLM main, weight release works and
+  drops the checkpoint to 28 GB.
 - **Peer weights.** Scale-out only: with nothing serving there is no peer.
 - **Streaming.** Needs [nixl#2672](https://github.com/ai-dynamo/nixl/pull/2672), unmerged. CRIU's
   serial dump (~4.2 GB/s) is the limit, not the network. Off InfiniBand, dump then copy: one

@@ -20,7 +20,7 @@ healthy, with warm compile caches.
 ## On vLLM main
 
 vLLM nightly `f2f9edca` with `patches/vllm` 0001 to 0007, weights released at prepare and
-reloaded from the model volume, no cuInterpose, CUDA graphs on. 2026-11-24, one run each.
+reloaded from the model volume, no cuInterpose, CUDA graphs on. 2026-11-25, one run each.
 
 Qwen3-30B-A3B with expert parallel, bench pod, each rank restored onto another rank's GPU:
 
@@ -47,9 +47,8 @@ restore:
 | Qwen2.5-VL-3B-Instruct, encoder CUDA graphs | 13.8 GB | 9.2 s | 9.7 s | 13.4 s | 74.5 s | |
 | gpt-oss-120b TP=4 | 28.0 GB | 17.8 s | 32.4 s | 37.5 s | 161.0 s | |
 
-gpt-oss-120b now survives the weight reload that left it incoherent on the earlier base. It still
-logs `YaRNScalingRotaryEmbedding: Failed to load weights`, which is the reload putting back the
-rotary cache it backed up.
+gpt-oss-120b logs `YaRNScalingRotaryEmbedding: Failed to load weights` during reload as it
+restores the backed-up rotary cache; outputs match cold boot.
 
 Qwen3-8B TP=1 as a DisaggregatedSet with NIXL prefill and decode roles under `snapshotd node`, KV
 over TCP. Times are pod creation to Ready:
@@ -108,8 +107,8 @@ completions to the same prompt on consecutive requests.
 
 ## gpt-oss-120b across two nodes
 
-TP=4 on 4 of 8 GPUs per node. Weights kept in the checkpoint (release fails for this model, see
-[Open](@/open.md)).
+TP=4 on 4 of 8 GPUs per node (measured on the earlier vLLM base, with weights kept in the
+checkpoint).
 
 ![Capture on one node, restore on another](../img/cross-node-lifecycle.png)
 

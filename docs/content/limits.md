@@ -87,7 +87,8 @@ Each gap below is the current behavior, then what is missing.
 - Only one container per pod (`--container`) is handled.
 - Weights are released and reloaded from the model volume. ModelExpress peer reload is not wired
   in.
-- The checkpoint RPCs exist only in `patches/vllm/0006`, on the Rust frontend.
+- The gRPC checkpoint RPCs exist only in `patches/vllm/0005` and `0006`, on the Rust frontend
+  (the HTTP `/checkpoint/*` routes work on both the Python and Rust frontends).
 
 Not needed, unlike the Dynamo Snapshot integration: `SnapshotJob`/`PodSnapshot`, donor pods, pods
 held unscheduled during capture, a volume every node mounts, and privileged workload pods.

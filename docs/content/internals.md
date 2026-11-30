@@ -64,11 +64,11 @@ VLLM_ALLREDUCE_USE_FLASHINFER=0
 --compilation-config '{"pass_config":{"fuse_allreduce_rms":false}}'
 ```
 
-0003 destroys the NCCL communicator at prepare and creates a new one at restore over legacy IPC,
+0004 destroys the NCCL communicator at prepare and creates a new one at restore over legacy IPC,
 releasing and recapturing CUDA graphs (~7 s at TP=2). The vLLM API server opens an `io_uring` that
 CRIU cannot dump, so `io_uring_setup` is blocked by seccomp.
 
-Without 0003, shared memory restores only onto GPUs with the same device minors
+Without 0004, shared memory restores only onto GPUs with the same device minors
 ([Limits](@/limits.md#tensor-parallel-below-a-whole-node)).
 
 ## Cross-node restore requirements

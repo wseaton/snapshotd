@@ -53,11 +53,9 @@ impl Transport {
 /// How in-flight requests are drained before a checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum PauseMode {
-    /// Let them finish.
     Wait,
-    /// Abort them.
     Abort,
-    /// Pause them and keep them for after the restore.
+    /// Pause in-flight requests and resume them after restore.
     Keep,
 }
 
@@ -128,7 +126,7 @@ impl Control {
         self.wait_for(Lifecycle::Prepared, limit).await
     }
 
-    /// Returns once the server serves.
+    /// Trigger vLLM restore and wait until the server is serving.
     pub async fn restore(&mut self, limit: Duration) -> Result<()> {
         match self {
             Self::Grpc(control) => control.restore().await?,

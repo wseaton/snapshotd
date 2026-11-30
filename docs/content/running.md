@@ -87,8 +87,8 @@ before a checkpoint, on either transport.
 For each pod on its node with the workload label:
 
 1. Find the container's PID through CRI and its GPUs through the kubelet's PodResources API.
-2. If the node holds a checkpoint for `<namespace>/<workload>/<pod-template-hash>`, restore it and
-   tell the shim to report ready.
+2. If the node holds a checkpoint for the pod's revision key (see below), restore it and tell the
+   shim to report ready.
 3. Otherwise let it cold boot, checkpoint it, restore it, publish the checkpoint, report ready.
 4. On failure the container exits and cold boots. No second attempt. A checkpoint that
    `--condemn-after` (2) pods in a row fail to restore is removed, and the next pod pulls or
@@ -237,9 +237,9 @@ layer:
 - runs the server as non-root with `/run/snapshotd` as an `emptyDir`, and keeps caches and `HOME`
   in `/dev/shm`, which travels with the checkpoint
 
-Not covered: TLS between gateway and vLLM, multi-node services (`LeaderWorkerSet` pods have no
-`pod-template-hash`; use `--revision-label`), and the endpoint picker's connections to a pod being
-checkpointed.
+Not covered: TLS between gateway and vLLM, multi-node services (multi-pod groups cold boot until
+coordinated group capture/restore is implemented), and the endpoint picker's connections to a pod
+being checkpointed.
 
 ## Prefill and decode
 

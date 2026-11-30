@@ -321,7 +321,8 @@ pub fn prepare_checkpoint(
     Ok(SharedMemory::Prepared(manifest))
 }
 
-/// participant. The PIDs are the checkpoint's namespace PIDs, which CRIU keeps.
+/// Re-import shared CUDA memory for each participant after CUDA restore.
+/// The PIDs are the checkpoint's namespace PIDs, which CRIU preserves.
 pub fn restore(config: &Config, ckpt_dir: &Path, manifest: &Manifest) -> Result<()> {
     run_coordinator(config, "--restore", ckpt_dir, &manifest.pids)
 }
