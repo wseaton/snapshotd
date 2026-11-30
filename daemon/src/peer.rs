@@ -153,7 +153,7 @@ impl Peers {
             classes,
             environment,
             transfers: Lanes::start(lanes, move |lane| {
-                Endpoint::new(&format!("{agent}-{lane}"), pool, false)
+                Endpoint::new(&format!("{agent}-{lane}"), pool, true)
             })?,
             turns: Arc::new(Semaphore::new(lanes)),
         });

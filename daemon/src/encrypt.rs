@@ -44,6 +44,63 @@ fn run(context: &mut CipherCtx, data: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// Reusable OpenSSL cipher context for one transfer worker thread.
+pub struct WorkerCipher(CipherCtx);
+
+impl WorkerCipher {
+    pub fn new() -> Result<Self> {
+        Ok(Self(CipherCtx::new()?))
+    }
+
+    /// Encrypt `data` in place under `key` with `place` as AAD.
+    /// `counter` must not repeat under `key`.
+    pub fn encrypt(
+        &mut self,
+        key: &TransferKey,
+        counter: u64,
+        place: Place,
+        data: &mut [u8],
+    ) -> Result<Tag> {
+        ensure!(data.len() == place.len, "the chunk is not its stated size");
+        self.0.encrypt_init(
+            Some(Cipher::aes_256_gcm()),
+            Some(&key.0),
+            Some(&TransferKey::nonce(counter)),
+        )?;
+        self.0.cipher_update(&place.bytes(), None)?;
+        run(&mut self.0, data)?;
+        self.0.cipher_final(&mut [])?;
+        let mut mac = [0; TAG_BYTES];
+        self.0.tag(&mut mac)?;
+        Ok(Tag { counter, mac })
+    }
+
+    /// Decrypt and authenticate `data` in place under `key`.
+    /// On error, `data` contains unauthenticated plaintext and must be discarded.
+    pub fn decrypt(
+        &mut self,
+        key: &TransferKey,
+        tag: &Tag,
+        place: Place,
+        data: &mut [u8],
+    ) -> Result<()> {
+        ensure!(data.len() == place.len, "the chunk is not its stated size");
+        self.0.decrypt_init(
+            Some(Cipher::aes_256_gcm()),
+            Some(&key.0),
+            Some(&TransferKey::nonce(tag.counter)),
+        )?;
+        self.0.cipher_update(&place.bytes(), None)?;
+        run(&mut self.0, data)?;
+        self.0.set_tag(&tag.mac)?;
+        self.0
+            .cipher_final(&mut [])
+            .ok()
+            .with_context(|| format!("the chunk at {place:?} is not what the sender encrypted"))?;
+        Ok(())
+    }
+}
+
 impl TransferKey {
     pub const BYTES: usize = 32;
 
@@ -67,46 +124,24 @@ impl TransferKey {
         nonce
     }
 
-    /// `counter` must not repeat under this key.
+    /// Encrypt `data` in place with `place` as AAD. `counter` must not repeat
+    /// under this key.
+    #[cfg(test)]
     pub fn encrypt(&self, counter: u64, place: Place, data: &mut [u8]) -> Result<Tag> {
-        ensure!(data.len() == place.len, "the chunk is not its stated size");
-        let mut context = CipherCtx::new()?;
-        context.encrypt_init(
-            Some(Cipher::aes_256_gcm()),
-            Some(&self.0),
-            Some(&Self::nonce(counter)),
-        )?;
-        context.cipher_update(&place.bytes(), None)?;
-        run(&mut context, data)?;
-        context.cipher_final(&mut [])?;
-        let mut mac = [0; TAG_BYTES];
-        context.tag(&mut mac)?;
-        Ok(Tag { counter, mac })
+        WorkerCipher::new()?.encrypt(self, counter, place, data)
     }
 
-    /// On an error `data` holds nothing that may be used.
+    /// Decrypt and authenticate `data` in place. On error, `data` contains
+    /// unauthenticated plaintext and must be discarded.
+    #[cfg(test)]
     pub fn decrypt(&self, tag: &Tag, place: Place, data: &mut [u8]) -> Result<()> {
-        ensure!(data.len() == place.len, "the chunk is not its stated size");
-        let mut context = CipherCtx::new()?;
-        context.decrypt_init(
-            Some(Cipher::aes_256_gcm()),
-            Some(&self.0),
-            Some(&Self::nonce(tag.counter)),
-        )?;
-        context.cipher_update(&place.bytes(), None)?;
-        run(&mut context, data)?;
-        context.set_tag(&tag.mac)?;
-        context
-            .cipher_final(&mut [])
-            .ok()
-            .with_context(|| format!("the chunk at {place:?} is not what the sender encrypted"))?;
-        Ok(())
+        WorkerCipher::new()?.decrypt(self, tag, place, data)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::encrypt::{PIECE, Place, TransferKey};
+    use crate::encrypt::{PIECE, Place, TransferKey, WorkerCipher};
 
     fn chunk(len: usize) -> (Place, Vec<u8>) {
         let place = Place {
@@ -178,5 +213,29 @@ mod tests {
         let key = TransferKey::generate().unwrap();
         let (place, mut data) = chunk(64);
         assert!(key.encrypt(1, place, &mut data[..63]).is_err());
+    }
+
+    #[test]
+    fn worker_cipher_reuses_context_across_chunks_and_after_errors() {
+        let key = TransferKey::generate().unwrap();
+        let mut enc = WorkerCipher::new().unwrap();
+        let mut dec = WorkerCipher::new().unwrap();
+
+        let (p1, plain1) = chunk(4096);
+        let mut buf1 = plain1.clone();
+        let tag1 = enc.encrypt(&key, 1, p1, &mut buf1).unwrap();
+
+        let mut bad = buf1.clone();
+        bad[0] ^= 1;
+        assert!(dec.decrypt(&key, &tag1, p1, &mut bad).is_err());
+
+        dec.decrypt(&key, &tag1, p1, &mut buf1).unwrap();
+        assert_eq!(buf1, plain1);
+
+        let (p2, plain2) = chunk(8192);
+        let mut buf2 = plain2.clone();
+        let tag2 = enc.encrypt(&key, 2, p2, &mut buf2).unwrap();
+        dec.decrypt(&key, &tag2, p2, &mut buf2).unwrap();
+        assert_eq!(buf2, plain2);
     }
 }

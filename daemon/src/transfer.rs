@@ -34,7 +34,7 @@ use nixl_sys::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::encrypt::{Place, Tag, TransferKey};
+use crate::encrypt::{Place, Tag, TransferKey, WorkerCipher};
 use crate::image::{self, Arena, Extent, HugeRegion, Store, huge_page_fraction};
 use crate::store::ensure_room;
 use crate::trace::{self, FILE_TRACKS, Trace};
@@ -429,6 +429,7 @@ pub fn send_over(
                 let trace = &trace;
                 let (read_ns, rdma_ns, encrypted) = (&read_ns, &rdma_ns, &encrypted);
                 scope.spawn(move || -> Result<()> {
+                    let mut cipher = key.map(|_| WorkerCipher::new()).transpose()?;
                     loop {
                         let next = jobs
                             .lock()
@@ -443,12 +444,13 @@ pub fn send_over(
                         handles[job.file]
                             .read_exact_at(buffer, job.offset)
                             .with_context(|| format!("read file {} at {}", job.file, job.offset))?;
-                        let tag = key
-                            .map(|key| {
+                        let tag = match (key, cipher.as_mut()) {
+                            (Some(key), Some(cipher)) => {
                                 let counter = encrypted.fetch_add(1, Ordering::Relaxed);
-                                key.encrypt(counter, job.place(), buffer)
-                            })
-                            .transpose()?;
+                                Some(cipher.encrypt(key, counter, job.place(), buffer)?)
+                            }
+                            _ => None,
+                        };
                         add(read_ns, read);
                         let args =
                             json!({ "file": job.file, "offset": job.offset, "bytes": job.len });
@@ -651,9 +653,8 @@ impl Destination {
         })
     }
 
-    /// Copy chunks in through shared mappings instead of `write`, which holds
-    /// the file's lock and so lets one chunk in at a time. For RAM-backed
-    /// files, where the copy is all there is.
+    /// Copy chunks in through `MAP_SHARED` mappings instead of `pwrite` (which
+    /// serializes on the inode lock). Intended for tmpfs/RAM-backed destinations.
     fn mapped(mut self) -> Self {
         if let Self::Disk { mapped, .. } = &mut self {
             *mapped = Some(Mutex::new(0));
@@ -788,10 +789,9 @@ pub fn receive_directory(
     image::serve_forever(&store, &image::serve_socket(dir)?)
 }
 
-/// Write what the sender at the other end of `stream` sends under `dir`, or
-/// into `arena` when there is one; the held image is returned then. With a
-/// `key`, every chunk must have been encrypted with it. Without an `endpoint`
-/// one is made to the sender's measure.
+/// Receive a checkpoint from `stream` into `dir` (or into `arena` when held in
+/// memory). When `key` is set, every chunk must authenticate under it. When
+/// `endpoint` is `None`, a temporary endpoint sized to the sender's pool is created.
 pub fn receive_over(
     stream: impl Control,
     dir: &Path,
@@ -875,17 +875,21 @@ pub fn receive_over(
             let (trace, written, arena) = (&trace, &written, arena.as_ref());
             writers.push(scope.spawn(move || -> Result<()> {
                 let run = || -> Result<()> {
+                    let mut cipher = key.map(|_| WorkerCipher::new()).transpose()?;
                     for (job, tag) in rx {
                         let write = Instant::now();
                         let write_at = trace::now();
                         // SAFETY: the sender does not reuse a slot before its
                         // acknowledgement, so nothing else touches it now.
                         let buffer = unsafe { slots.slice_mut(slot, job.len) };
-                        match (key, tag) {
-                            (Some(key), Some(tag)) => key.decrypt(&tag, job.place(), buffer)?,
-                            (Some(_), None) => bail!("the sender did not encrypt a chunk"),
-                            (None, Some(_)) => bail!("an encrypted chunk and no key for it"),
-                            (None, None) => {}
+                        match (key, cipher.as_mut(), tag) {
+                            (Some(key), Some(cipher), Some(tag)) => {
+                                cipher.decrypt(key, &tag, job.place(), buffer)?
+                            }
+                            (Some(_), _, None) => bail!("the sender did not encrypt a chunk"),
+                            (None, _, Some(_)) => bail!("an encrypted chunk and no key for it"),
+                            (None, _, None) => {}
+                            (Some(_), None, Some(_)) => unreachable!(),
                         }
                         destination(job.file)?
                             .write(buffer, job.offset, arena)

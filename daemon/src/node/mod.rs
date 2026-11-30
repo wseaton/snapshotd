@@ -374,8 +374,8 @@ async fn container_init(
 }
 
 impl Args {
-    /// Where and how to reach the server of a pod at `address`. An annotation
-    /// that names no transport falls back to the node's, with a warning.
+    /// Resolve the vLLM control endpoint for a pod. Unrecognized annotation
+    /// values fall back to the node default with a warning.
     fn control(&self, sandbox: &Sandbox, address: IpAddr) -> Endpoint {
         let named = sandbox.annotations.get(&self.control_annotation);
         let transport = Transport::named(named.map(String::as_str), self.control_transport)
@@ -696,6 +696,37 @@ async fn bring_up(
     }
 }
 
+/// Removes the pod's `incoming-<pod>` staging directory on drop unless
+/// disarmed after a successful publish, preventing multi-GB leaks if a capture
+/// fails or its watch task is aborted.
+struct StagingGuard<'a> {
+    store: &'a RevisionStore,
+    armed: bool,
+}
+
+impl<'a> StagingGuard<'a> {
+    fn new(store: &'a RevisionStore) -> Self {
+        Self { store, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(error) = self.store.clear_staging()
+        {
+            warn!(
+                error = %format_args!("{error:#}"),
+                "could not remove staging directory"
+            );
+        }
+    }
+}
+
 async fn capture(
     node: &Node,
     pod: &Pod,
@@ -705,6 +736,7 @@ async fn capture(
     info!("cold booting; this pod gives the revision its checkpoint");
     let (server, control, _) = cold_boot(node, pod, shim).await?;
     store.clear_staging()?;
+    let mut guard = StagingGuard::new(store);
     let staging = store.staging_dir();
     let cycled = async {
         let asked = Instant::now();
@@ -719,6 +751,7 @@ async fn capture(
     .await;
     adopt_or_give_up(node, cycled, pod, store, None, shim).await?;
     store.publish()?;
+    guard.disarm();
     info!(image = %store.image_dir().display(), "checkpoint published on this node");
     Ok(Served::Captured)
 }

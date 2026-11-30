@@ -12,7 +12,10 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt;
+use std::fs;
+use std::path::Path;
 use std::str::FromStr;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -29,6 +32,8 @@ use uuid::Uuid;
 const LIBCUDA: &str = "libcuda.so.1";
 const NVML: &str = "libnvidia-ml.so.1";
 
+static DRIVER: Mutex<Option<&'static Driver>> = Mutex::new(None);
+
 type Init = unsafe extern "C" fn(u32) -> CUresult;
 type GetState = unsafe extern "C" fn(i32, *mut CUprocessState) -> CUresult;
 type GetRestoreThreadId = unsafe extern "C" fn(i32, *mut i32) -> CUresult;
@@ -43,6 +48,26 @@ pub enum Phase {
     Locked,
     Checkpointed,
     Failed,
+}
+
+/// Interface to the CUDA process checkpoint driver API.
+/// Implemented by [`Driver`] for real GPUs and mocked in unit tests.
+pub trait CudaBackend: Sync {
+    fn state(&self, pid: i32) -> Result<CUprocessState>;
+    fn is_cuda_process(&self, pid: i32) -> bool;
+    fn lock(&self, pid: i32, timeout: Duration) -> Result<()>;
+    fn checkpoint(&self, pid: i32) -> Result<()>;
+    fn restore(&self, pid: i32, map: &GpuMap) -> Result<()>;
+    fn unlock(&self, pid: i32) -> Result<()>;
+
+    fn phase(&self, pid: i32) -> Result<Phase> {
+        Ok(match self.state(pid)? {
+            CUprocessState::CU_PROCESS_STATE_RUNNING => Phase::Running,
+            CUprocessState::CU_PROCESS_STATE_LOCKED => Phase::Locked,
+            CUprocessState::CU_PROCESS_STATE_CHECKPOINTED => Phase::Checkpointed,
+            _ => Phase::Failed,
+        })
+    }
 }
 
 pub struct Driver {
@@ -64,6 +89,20 @@ fn check(call: &str, pid: i32, result: CUresult) -> Result<()> {
 }
 
 impl Driver {
+    /// Return the process-wide `libcuda.so.1` handle, loading and initializing
+    /// it once on first use.
+    pub fn global() -> Result<&'static Self> {
+        let mut slot = DRIVER
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CUDA driver lock poisoned"))?;
+        if let Some(driver) = *slot {
+            return Ok(driver);
+        }
+        let driver: &'static Self = Box::leak(Box::new(Self::load()?));
+        *slot = Some(driver);
+        Ok(driver)
+    }
+
     pub fn load() -> Result<Self> {
         // SAFETY: libcuda's initializers have no preconditions.
         let library =
@@ -86,6 +125,20 @@ impl Driver {
     }
 
     pub fn state(&self, pid: i32) -> Result<CUprocessState> {
+        <Self as CudaBackend>::state(self, pid)
+    }
+
+    pub fn phase(&self, pid: i32) -> Result<Phase> {
+        <Self as CudaBackend>::phase(self, pid)
+    }
+
+    pub fn is_cuda_process(&self, pid: i32) -> bool {
+        <Self as CudaBackend>::is_cuda_process(self, pid)
+    }
+}
+
+impl CudaBackend for Driver {
+    fn state(&self, pid: i32) -> Result<CUprocessState> {
         let mut state = CUprocessState::CU_PROCESS_STATE_FAILED;
         // SAFETY: `state` is a valid out pointer.
         check("cuCheckpointProcessGetState", pid, unsafe {
@@ -94,16 +147,7 @@ impl Driver {
         Ok(state)
     }
 
-    pub fn phase(&self, pid: i32) -> Result<Phase> {
-        Ok(match self.state(pid)? {
-            CUprocessState::CU_PROCESS_STATE_RUNNING => Phase::Running,
-            CUprocessState::CU_PROCESS_STATE_LOCKED => Phase::Locked,
-            CUprocessState::CU_PROCESS_STATE_CHECKPOINTED => Phase::Checkpointed,
-            _ => Phase::Failed,
-        })
-    }
-
-    pub fn is_cuda_process(&self, pid: i32) -> bool {
+    fn is_cuda_process(&self, pid: i32) -> bool {
         let mut tid = 0;
         // SAFETY: `tid` is a valid out pointer.
         let result = unsafe { (self.get_restore_thread_id)(pid, &mut tid) };
@@ -152,46 +196,120 @@ impl Driver {
     }
 }
 
-/// Run `op` for every pid at once and report every failure.
-fn each(pids: &[i32], op: impl Fn(i32) -> Result<()> + Sync) -> Result<()> {
-    let failures: Vec<String> = std::thread::scope(|scope| {
+/// Run `op` for every pid in parallel, returning `(succeeded_pids, failure_messages)`.
+fn each_tracked(pids: &[i32], op: impl Fn(i32) -> Result<()> + Sync) -> (Vec<i32>, Vec<String>) {
+    let outcomes: Vec<(i32, Result<()>)> = std::thread::scope(|scope| {
         let jobs: Vec<_> = pids
             .iter()
             .map(|&pid| {
                 let op = &op;
-                scope.spawn(move || op(pid))
+                (pid, scope.spawn(move || op(pid)))
             })
             .collect();
         jobs.into_iter()
-            .filter_map(|job| match job.join() {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(format!("{error:#}")),
-                Err(_) => Some("checkpoint thread panicked".to_string()),
+            .map(|(pid, job)| match job.join() {
+                Ok(result) => (pid, result),
+                Err(_) => (pid, Err(anyhow::anyhow!("checkpoint thread panicked"))),
             })
             .collect()
     });
-    ensure!(failures.is_empty(), "{}", failures.join("; "));
-    Ok(())
+    let mut succeeded = Vec::new();
+    let mut failures = Vec::new();
+    for (pid, result) in outcomes {
+        match result {
+            Ok(()) => succeeded.push(pid),
+            Err(error) => failures.push(format!("{error:#}")),
+        }
+    }
+    (succeeded, failures)
 }
 
-fn timed(phase: &str, run: impl FnOnce() -> Result<()>) -> Result<()> {
+fn timed<T>(phase: &str, run: impl FnOnce() -> Result<T>) -> Result<T> {
     let start = Instant::now();
-    run()?;
+    let result = run()?;
     tracing::debug!(
         seconds = %format_args!("{:.3}", start.elapsed().as_secs_f64()),
         "CUDA {phase}"
     );
-    Ok(())
+    Ok(result)
 }
 
-pub fn checkpoint_job(driver: &Driver, pids: &[i32], lock_timeout: Duration) -> Result<()> {
-    timed("lock", || each(pids, |pid| driver.lock(pid, lock_timeout)))?;
-    timed("checkpoint", || each(pids, |pid| driver.checkpoint(pid)))
+/// Lock all `pids`, then checkpoint all `pids`. On partial failure in either
+/// phase, rolls back the processes that already transitioned so none are left
+/// stranded in `Locked` or `Checkpointed`.
+pub fn checkpoint_job(
+    driver: &impl CudaBackend,
+    pids: &[i32],
+    lock_timeout: Duration,
+) -> Result<()> {
+    timed("lock", || {
+        let (locked, failures) = each_tracked(pids, |pid| driver.lock(pid, lock_timeout));
+        if !failures.is_empty() {
+            if !locked.is_empty() {
+                let (_, rollback_failures) = each_tracked(&locked, |pid| driver.unlock(pid));
+                if !rollback_failures.is_empty() {
+                    tracing::warn!(
+                        errors = %rollback_failures.join("; "),
+                        "CUDA lock rollback failed"
+                    );
+                }
+            }
+            ensure!(false, "{}", failures.join("; "));
+        }
+        Ok(())
+    })?;
+    timed("checkpoint", || {
+        let (checkpointed, failures) = each_tracked(pids, |pid| driver.checkpoint(pid));
+        if !failures.is_empty() {
+            if !checkpointed.is_empty() {
+                let identity = GpuMap::default();
+                let (_, restore_failures) =
+                    each_tracked(&checkpointed, |pid| driver.restore(pid, &identity));
+                if !restore_failures.is_empty() {
+                    tracing::warn!(
+                        errors = %restore_failures.join("; "),
+                        "CUDA checkpoint rollback restore failed"
+                    );
+                }
+            }
+            let (_, unlock_failures) = each_tracked(pids, |pid| driver.unlock(pid));
+            if !unlock_failures.is_empty() {
+                tracing::warn!(
+                    errors = %unlock_failures.join("; "),
+                    "CUDA checkpoint rollback unlock failed"
+                );
+            }
+            ensure!(false, "{}", failures.join("; "));
+        }
+        Ok(())
+    })
 }
 
-pub fn restore_job(driver: &Driver, pids: &[i32], map: &GpuMap) -> Result<()> {
-    timed("restore", || each(pids, |pid| driver.restore(pid, map)))?;
-    timed("unlock", || each(pids, |pid| driver.unlock(pid)))
+/// Restore all `pids` (optionally remapping GPUs), then unlock all `pids`.
+/// If `restore` fails for a subset of processes, re-checkpoints the ones that
+/// succeeded so the job is not left torn.
+pub fn restore_job(driver: &impl CudaBackend, pids: &[i32], map: &GpuMap) -> Result<()> {
+    timed("restore", || {
+        let (restored, failures) = each_tracked(pids, |pid| driver.restore(pid, map));
+        if !failures.is_empty() {
+            if !restored.is_empty() {
+                let (_, rollback_failures) = each_tracked(&restored, |pid| driver.checkpoint(pid));
+                if !rollback_failures.is_empty() {
+                    tracing::warn!(
+                        errors = %rollback_failures.join("; "),
+                        "CUDA restore rollback failed"
+                    );
+                }
+            }
+            ensure!(false, "{}", failures.join("; "));
+        }
+        Ok(())
+    })?;
+    timed("unlock", || {
+        let (_, failures) = each_tracked(pids, |pid| driver.unlock(pid));
+        ensure!(failures.is_empty(), "{}", failures.join("; "));
+        Ok(())
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +379,39 @@ pub fn process_tree(root: i32) -> Vec<i32> {
         pids.extend(children(pid));
     }
     pids
+}
+
+/// Parse the unified cgroup v2 path (`0::<path>`) from `/proc/<pid>/cgroup`.
+fn cgroup_v2_path(content: &str) -> Option<&str> {
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .filter(|path| !path.is_empty() && path.starts_with('/'))
+}
+
+/// Read all PIDs in the same cgroup v2 as `root`, if accessible.
+/// Unlike walking `/proc/<pid>/task/*/children`, reading `cgroup.procs` is
+/// atomic with respect to thread creation and process forks.
+fn cgroup_pids(root: i32) -> Option<Vec<i32>> {
+    let cgroup = fs::read_to_string(format!("/proc/{root}/cgroup")).ok()?;
+    let rel = cgroup_v2_path(&cgroup)?.trim_start_matches('/');
+    let procs = Path::new("/sys/fs/cgroup").join(rel).join("cgroup.procs");
+    let text = fs::read_to_string(procs).ok()?;
+    let pids: Vec<i32> = text
+        .lines()
+        .filter_map(|line| line.trim().parse::<i32>().ok())
+        .collect();
+    if pids.contains(&root) {
+        Some(pids)
+    } else {
+        None
+    }
+}
+
+/// Return all PIDs belonging to `root`'s container: reads cgroup v2
+/// `cgroup.procs` when available, falling back to [`process_tree`].
+pub fn container_pids(root: i32) -> Vec<i32> {
+    cgroup_pids(root).unwrap_or_else(|| process_tree(root))
 }
 
 /// A GPU UUID as `nvidia-smi` and `NVIDIA_VISIBLE_DEVICES` print it.
@@ -397,7 +548,169 @@ impl fmt::Display for GpuMap {
 
 #[cfg(test)]
 mod tests {
-    use crate::cuda::{Gpu, GpuMap, GpuUuid, pick, process_tree};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use anyhow::{Result, bail};
+    use cudarc::driver::sys::CUprocessState;
+
+    use crate::cuda::{
+        CudaBackend, Gpu, GpuMap, GpuUuid, Phase, cgroup_v2_path, checkpoint_job, pick,
+        process_tree, restore_job,
+    };
+
+    /// Stateful in-memory fake implementing [`CudaBackend`] with fault injection.
+    struct FakeDriver {
+        states: Mutex<BTreeMap<i32, CUprocessState>>,
+        fail_lock: BTreeSet<i32>,
+        fail_checkpoint: BTreeSet<i32>,
+        fail_restore: BTreeSet<i32>,
+    }
+
+    impl FakeDriver {
+        fn new(pids: &[i32], initial: CUprocessState) -> Self {
+            Self {
+                states: Mutex::new(pids.iter().map(|&pid| (pid, initial)).collect()),
+                fail_lock: BTreeSet::new(),
+                fail_checkpoint: BTreeSet::new(),
+                fail_restore: BTreeSet::new(),
+            }
+        }
+
+        fn states(&self) -> BTreeMap<i32, Phase> {
+            let pids: Vec<i32> = self.states.lock().unwrap().keys().copied().collect();
+            pids.into_iter()
+                .map(|pid| (pid, self.phase(pid).unwrap()))
+                .collect()
+        }
+    }
+
+    impl CudaBackend for FakeDriver {
+        fn state(&self, pid: i32) -> Result<CUprocessState> {
+            self.states
+                .lock()
+                .unwrap()
+                .get(&pid)
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("unknown pid {pid}"))
+        }
+
+        fn is_cuda_process(&self, pid: i32) -> bool {
+            self.states.lock().unwrap().contains_key(&pid)
+        }
+
+        fn lock(&self, pid: i32, _timeout: Duration) -> Result<()> {
+            if self.fail_lock.contains(&pid) {
+                bail!("injected lock failure for pid {pid}");
+            }
+            let mut states = self.states.lock().unwrap();
+            let state = states.get_mut(&pid).unwrap();
+            if *state != CUprocessState::CU_PROCESS_STATE_RUNNING {
+                bail!("cannot lock pid {pid} in state {state:?}");
+            }
+            *state = CUprocessState::CU_PROCESS_STATE_LOCKED;
+            Ok(())
+        }
+
+        fn checkpoint(&self, pid: i32) -> Result<()> {
+            if self.fail_checkpoint.contains(&pid) {
+                bail!("injected checkpoint failure for pid {pid}");
+            }
+            let mut states = self.states.lock().unwrap();
+            let state = states.get_mut(&pid).unwrap();
+            if *state != CUprocessState::CU_PROCESS_STATE_LOCKED {
+                bail!("cannot checkpoint pid {pid} in state {state:?}");
+            }
+            *state = CUprocessState::CU_PROCESS_STATE_CHECKPOINTED;
+            Ok(())
+        }
+
+        fn restore(&self, pid: i32, _map: &GpuMap) -> Result<()> {
+            if self.fail_restore.contains(&pid) {
+                bail!("injected restore failure for pid {pid}");
+            }
+            let mut states = self.states.lock().unwrap();
+            let state = states.get_mut(&pid).unwrap();
+            if *state != CUprocessState::CU_PROCESS_STATE_CHECKPOINTED {
+                bail!("cannot restore pid {pid} in state {state:?}");
+            }
+            *state = CUprocessState::CU_PROCESS_STATE_LOCKED;
+            Ok(())
+        }
+
+        fn unlock(&self, pid: i32) -> Result<()> {
+            let mut states = self.states.lock().unwrap();
+            let state = states.get_mut(&pid).unwrap();
+            if *state != CUprocessState::CU_PROCESS_STATE_LOCKED {
+                bail!("cannot unlock pid {pid} in state {state:?}");
+            }
+            *state = CUprocessState::CU_PROCESS_STATE_RUNNING;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn checkpoint_and_restore_transition_all_ranks() {
+        let pids = [10, 11, 12, 13];
+        let driver = FakeDriver::new(&pids, CUprocessState::CU_PROCESS_STATE_RUNNING);
+        checkpoint_job(&driver, &pids, Duration::from_secs(5)).unwrap();
+        assert!(driver.states().values().all(|&p| p == Phase::Checkpointed));
+        restore_job(&driver, &pids, &GpuMap::default()).unwrap();
+        assert!(driver.states().values().all(|&p| p == Phase::Running));
+    }
+
+    #[test]
+    fn partial_lock_failure_unlocks_already_locked_ranks() {
+        let pids = [10, 11, 12, 13];
+        let mut driver = FakeDriver::new(&pids, CUprocessState::CU_PROCESS_STATE_RUNNING);
+        driver.fail_lock.insert(12);
+        let err = checkpoint_job(&driver, &pids, Duration::from_secs(5)).unwrap_err();
+        assert!(err.to_string().contains("pid 12"), "{err}");
+        assert!(
+            driver.states().values().all(|&p| p == Phase::Running),
+            "locked ranks must be unlocked on rollback: {:?}",
+            driver.states()
+        );
+    }
+
+    #[test]
+    fn partial_checkpoint_failure_restores_and_unlocks_all_ranks() {
+        let pids = [10, 11, 12, 13];
+        let mut driver = FakeDriver::new(&pids, CUprocessState::CU_PROCESS_STATE_RUNNING);
+        driver.fail_checkpoint.insert(13);
+        let err = checkpoint_job(&driver, &pids, Duration::from_secs(5)).unwrap_err();
+        assert!(err.to_string().contains("pid 13"), "{err}");
+        assert!(
+            driver.states().values().all(|&p| p == Phase::Running),
+            "all ranks must return to Running on rollback: {:?}",
+            driver.states()
+        );
+    }
+
+    #[test]
+    fn partial_restore_failure_recheckpoints_restored_ranks() {
+        let pids = [10, 11, 12, 13];
+        let mut driver = FakeDriver::new(&pids, CUprocessState::CU_PROCESS_STATE_CHECKPOINTED);
+        driver.fail_restore.insert(11);
+        let err = restore_job(&driver, &pids, &GpuMap::default()).unwrap_err();
+        assert!(err.to_string().contains("pid 11"), "{err}");
+        assert!(
+            driver.states().values().all(|&p| p == Phase::Checkpointed),
+            "restored ranks must return to Checkpointed on rollback: {:?}",
+            driver.states()
+        );
+    }
+
+    #[test]
+    fn cgroup_v2_path_parses_unified_hierarchy() {
+        assert_eq!(
+            cgroup_v2_path("0::/kubepods.slice/pod123/cri-containerd.scope\n"),
+            Some("/kubepods.slice/pod123/cri-containerd.scope")
+        );
+        assert_eq!(cgroup_v2_path("1:name=systemd:/foo\n0::/\n"), Some("/"));
+        assert_eq!(cgroup_v2_path("1:cpu:/foo\n"), None);
+    }
 
     #[test]
     fn a_pods_gpus_come_back_in_the_nodes_order() {

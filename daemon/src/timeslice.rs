@@ -13,7 +13,7 @@
 //! memory. A job's state is read from the driver and NVML each time it is
 //! asked for: running while a process of it holds device memory, saved
 //! while its processes are checkpointed, idle otherwise.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -72,17 +72,15 @@ struct Process {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Seen {
     Idle,
-    /// The processes that hold device memory.
     Running(Vec<i32>),
-    /// The processes that are checkpointed.
     Saved(Vec<i32>),
-    /// Paused in part, or a process is stuck between the two.
+    /// Mixed checkpointed/running ranks, or a rank stuck in `Locked`/`Failed`.
     Torn,
 }
 
 impl Seen {
-    /// A process that has loaded CUDA and holds no device memory counts for
-    /// nothing, as it does not for the upstream agent.
+    /// Classify a job from its CUDA processes. Processes that loaded CUDA
+    /// without allocating device memory are ignored, matching the upstream agent.
     fn of(processes: &[Process]) -> Self {
         let pids = |wanted: fn(&Process) -> bool| -> Vec<i32> {
             processes
@@ -207,15 +205,18 @@ impl Agent {
         }
         let nvml = Arc::clone(&self.nvml);
         tokio::task::spawn_blocking(move || {
-            let driver = Driver::load()?;
+            let driver = Driver::global()?;
             let held = device_bytes(&nvml)?;
             roots
                 .into_iter()
                 .map(|(job, roots)| {
-                    let processes = roots
+                    let pids: BTreeSet<i32> = roots
                         .into_iter()
-                        .flat_map(cuda::process_tree)
+                        .flat_map(cuda::container_pids)
                         .filter(|&pid| driver.is_cuda_process(pid))
+                        .collect();
+                    let processes = pids
+                        .into_iter()
                         .map(|pid| {
                             Ok(Process {
                                 pid,
@@ -245,8 +246,8 @@ impl Agent {
         let pausing = matches!(step, Step::Pause(_));
         let done = tokio::task::spawn_blocking(move || match step {
             Step::Nothing => Ok(()),
-            Step::Pause(pids) => cuda::checkpoint_job(&Driver::load()?, &pids, lock),
-            Step::Resume(pids) => cuda::restore_job(&Driver::load()?, &pids, &GpuMap::default()),
+            Step::Pause(pids) => cuda::checkpoint_job(Driver::global()?, &pids, lock),
+            Step::Resume(pids) => cuda::restore_job(Driver::global()?, &pids, &GpuMap::default()),
         })
         .await
         .context("the driver call panicked")?;

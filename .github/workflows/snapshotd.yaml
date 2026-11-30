@@ -84,7 +84,7 @@ jobs:
       - run: daemon/e2e/peers.sh
 
   image:
-    needs: [check, e2e, e2e-peers]
+    needs: [check, e2e, e2e-disaggregated, e2e-peers]
     runs-on: ubuntu-latest
     permissions:
       contents: read

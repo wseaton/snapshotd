@@ -167,8 +167,8 @@ impl Pod {
             return Ok(Vec::new());
         }
         blocking(move || {
-            let driver = Driver::load()?;
-            Ok(cuda::process_tree(server.0)
+            let driver = Driver::global()?;
+            Ok(cuda::container_pids(server.0)
                 .into_iter()
                 .filter(|&pid| driver.is_cuda_process(pid))
                 .collect())
@@ -216,7 +216,7 @@ impl Pod {
             let lock = Duration::from_secs(self.options.cuda_lock_timeout_s);
             step::run(
                 Step::CudaCheckpoint,
-                blocking(move || cuda::checkpoint_job(&Driver::load()?, &processes, lock)),
+                blocking(move || cuda::checkpoint_job(Driver::global()?, &processes, lock)),
             )
             .await?;
         }
@@ -339,7 +339,7 @@ impl Pod {
             }
             step::run(
                 Step::CudaRestore,
-                blocking(move || cuda::restore_job(&Driver::load()?, &processes, &map)),
+                blocking(move || cuda::restore_job(Driver::global()?, &processes, &map)),
             )
             .await?;
             let (config, img) = (self.cuinterpose(), image.join("img"));
