@@ -935,6 +935,11 @@ async fn serve(args: Args) -> Result<()> {
 }
 
 pub fn run(args: Args) -> Result<()> {
+    #[cfg(feature = "nixl")]
+    // SAFETY: called on the main thread before the Tokio runtime or lane threads start.
+    unsafe {
+        peer::configure_ucx_devices(&args.peers);
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

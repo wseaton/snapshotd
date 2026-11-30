@@ -191,7 +191,9 @@ impl Endpoint {
         } else {
             HugeRegion::of_small_pages(len)?
         };
-        region.as_mut().fill(0);
+        if region.populate().is_err() {
+            region.as_mut().fill(0);
+        }
         let huge_page_fraction = huge_page_fraction(&[(region.address(), region.len())]);
 
         let agent = Agent::new(name).map_err(|e| anyhow!("create NIXL agent: {e}"))?;

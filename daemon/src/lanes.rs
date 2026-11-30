@@ -19,9 +19,28 @@ impl<R> Clone for Lanes<R> {
 }
 
 impl<R: 'static> Lanes<R> {
-    /// `make` is called on a lane's own thread, with the lane's number.
+    /// Start `count` worker lanes whose resources are created lazily on first use.
+    #[cfg(test)]
     pub fn start(
         count: usize,
+        make: impl Fn(usize) -> Result<R> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::spawn(count, false, make)
+    }
+
+    /// Start `count` worker lanes and initialize each lane's resource in the
+    /// background immediately so the first transfer does not pay allocation or
+    /// RDMA registration latency.
+    pub fn start_warm(
+        count: usize,
+        make: impl Fn(usize) -> Result<R> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::spawn(count, true, make)
+    }
+
+    fn spawn(
+        count: usize,
+        prewarm: bool,
         make: impl Fn(usize) -> Result<R> + Send + Sync + 'static,
     ) -> Result<Self> {
         let (jobs, queue) = mpsc::channel::<Job<R>>();
@@ -31,7 +50,21 @@ impl<R: 'static> Lanes<R> {
             std::thread::Builder::new()
                 .name(format!("lane-{lane}"))
                 .spawn(move || {
-                    let mut resource = None;
+                    let mut resource = if prewarm {
+                        match make(lane) {
+                            Ok(made) => Some(made),
+                            Err(error) => {
+                                tracing::warn!(
+                                    lane,
+                                    error = %format_args!("{error:#}"),
+                                    "lane prewarm failed; will retry on first transfer"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     loop {
                         let next = match queue.lock() {
                             Ok(queue) => queue.recv(),
@@ -162,5 +195,21 @@ mod tests {
             .unwrap();
         holder.join().unwrap().unwrap();
         assert_eq!(*order.lock().unwrap(), ["first", "second"]);
+    }
+
+    #[test]
+    fn start_warm_initializes_all_lanes_before_first_job() {
+        let made = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&made);
+        let lanes =
+            Lanes::start_warm(2, move |_| Ok(count.fetch_add(1, Ordering::SeqCst))).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while made.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(made.load(Ordering::SeqCst), 2);
+        let id = lanes.run(|resource: &usize| Ok(*resource)).unwrap();
+        assert!(id < 2);
+        assert_eq!(made.load(Ordering::SeqCst), 2);
     }
 }
