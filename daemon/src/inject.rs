@@ -1,8 +1,5 @@
-//! Make a directory of this mount namespace appear inside a container's.
-//!
-//! ```text
-//! open_tree(source, CLONE)  ─►  setns(container's mount namespace)  ─►  move_mount(tree, target)
-//! ```
+//! Bind-mount a host directory into a container's mount namespace using
+//! `open_tree(OPEN_TREE_CLONE)` -> `setns` -> `move_mount`.
 use std::fs::{self, File};
 use std::os::fd::AsFd;
 use std::path::PathBuf;

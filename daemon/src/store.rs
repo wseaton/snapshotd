@@ -49,9 +49,9 @@ pub const RESTORE_LOG_TAIL: usize = 4096;
 const ROLE_SEPARATOR: char = '@';
 const MEMBER_SEPARATOR: char = '+';
 
-/// What a checkpoint is of: a workload, the role it plays in a disaggregated
-/// deployment, and which pod of a multi-pod group it is. Its path component
-/// is `name`, `name@role`, `name+member` or `name@role+member`.
+/// Identifies a checkpoint's target workload, optional disaggregated role, and
+/// optional multi-pod group member index (`name`, `name@role`, `name+member`,
+/// or `name@role+member`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Workload {
     name: String,
@@ -179,7 +179,7 @@ impl fmt::Display for RevisionKey {
     }
 }
 
-/// One place checkpoints are kept, and what it allows.
+/// Storage class configuration (directory, space limits, and retention).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Class {
@@ -355,7 +355,7 @@ impl Classes {
         self.0.iter().map(|(name, class)| (name.as_str(), class))
     }
 
-    /// In whichever class holds it.
+    /// Return the image directory for `revision` from the first store class that holds it.
     #[cfg(any(test, feature = "nixl"))]
     pub fn image_of(&self, revision: &RevisionKey) -> Option<PathBuf> {
         self.0
@@ -380,7 +380,7 @@ pub fn ensure_room(dir: &Path, bytes: u64) -> Result<()> {
     Ok(())
 }
 
-/// What cannot be read counts as nothing.
+/// Recursively sum regular-file sizes under `dir`, ignoring unreadable entries.
 pub fn directory_bytes(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;

@@ -290,10 +290,10 @@ fn cuinterpose_command(command: CuinterposeCommand) -> Result<()> {
 }
 
 fn cuda_command(command: CudaCommand) -> Result<()> {
-    let driver = Driver::load()?;
+    let driver = Driver::global()?;
     match command {
         CudaCommand::Pids { root } => {
-            let pids: Vec<String> = cuda::process_tree(root)
+            let pids: Vec<String> = cuda::container_pids(root)
                 .into_iter()
                 .filter(|&pid| driver.is_cuda_process(pid))
                 .map(|pid| pid.to_string())
@@ -308,7 +308,7 @@ fn cuda_command(command: CudaCommand) -> Result<()> {
         CudaCommand::Checkpoint {
             lock_timeout_ms,
             pids,
-        } => cuda::checkpoint_job(&driver, &pids, Duration::from_millis(lock_timeout_ms))?,
+        } => cuda::checkpoint_job(driver, &pids, Duration::from_millis(lock_timeout_ms))?,
         CudaCommand::Restore {
             source,
             target,
@@ -319,7 +319,7 @@ fn cuda_command(command: CudaCommand) -> Result<()> {
             if !map.is_identity() {
                 println!("remap {map}");
             }
-            cuda::restore_job(&driver, &pids, &map)?;
+            cuda::restore_job(driver, &pids, &map)?;
         }
     }
     Ok(())

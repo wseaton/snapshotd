@@ -1,8 +1,4 @@
-//! An authenticated connection between the daemons of two nodes.
-//!
-//! ```text
-//! asking daemon ══ TLS ══► kube-rbac-proxy ── HTTP, inside the pod ──► holding daemon
-//! ```
+//! Authenticated HTTP/1.1 upgrade tunnel between peer daemons via kube-rbac-proxy.
 use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::fs;
@@ -348,9 +344,9 @@ pub async fn ask<T: Send + 'static>(
     }
 }
 
-/// The order in which the daemon at `own` asks `peers`. It only spreads
-/// askers over the peers, so they do not all start with the same one; a
-/// ranking by distance or load belongs here.
+/// Tie-breaker ordering for peer queries: deterministically rotates `peers` by
+/// `own` IP so asking nodes do not all hit the same peer first. Topology and
+/// free-lane ranking happen in `topology::nearest_first`.
 pub fn ask_order(own: std::net::IpAddr, mut peers: Vec<SocketAddr>) -> Vec<SocketAddr> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     peers.sort();
