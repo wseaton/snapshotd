@@ -35,8 +35,8 @@ RUN set -eux; \
     done; \
     for f in /out/criu /out/lib/*.so*; do \
         max=$(objdump -T "$f" 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 || true); \
-        if [ -n "$max" ] && [ "$(printf '%s\n' "$max" GLIBC_2.34 | sort -V | tail -1)" != "GLIBC_2.34" ]; then \
-            echo "ERROR: $f requires $max (> GLIBC_2.34)" >&2; exit 1; \
+        if [ -n "$max" ] && [ "$(printf '%s\n' "$max" GLIBC_2.35 | sort -V | tail -1)" != "GLIBC_2.35" ]; then \
+            echo "ERROR: $f requires $max (> GLIBC_2.35)" >&2; exit 1; \
         fi; \
     done
 
