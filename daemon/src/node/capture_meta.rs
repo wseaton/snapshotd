@@ -76,7 +76,7 @@ impl CaptureRecorder {
                     uuid: gpu.uuid.to_string(),
                     ..GpuDeviceInfo::default()
                 };
-                if let Ok(device) = nvml.device_by_uuid(&info.uuid) {
+                if let Ok(device) = nvml.device_by_uuid(info.uuid.as_str()) {
                     if let Ok(name) = device.name() {
                         info.name = name;
                     }
