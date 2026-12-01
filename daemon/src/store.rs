@@ -365,6 +365,16 @@ impl Classes {
     }
 }
 
+/// Return whether `dir` resides on a RAM-backed filesystem (`tmpfs` or `ramfs`),
+/// where `O_DIRECT` fails with `EINVAL`, `fsync` is unnecessary, and parallel
+/// `MAP_SHARED` writes bypass the VFS inode lock.
+#[cfg(any(test, feature = "nixl"))]
+pub fn is_ram_backed(dir: &Path) -> bool {
+    const TMPFS_MAGIC: i64 = 0x0102_1994;
+    const RAMFS_MAGIC: i64 = 0x8584_58f6;
+    rustix::fs::statfs(dir).is_ok_and(|stat| matches!(stat.f_type, TMPFS_MAGIC | RAMFS_MAGIC))
+}
+
 fn free_bytes(dir: &Path) -> Result<u64> {
     let stat = rustix::fs::statvfs(dir).with_context(|| format!("stat {}", dir.display()))?;
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
@@ -1113,6 +1123,12 @@ mod tests {
         assert!(ensure_room(&dir, u64::MAX).is_err());
         assert!(ensure_room(&dir.join("missing"), 1).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dev_shm_is_detected_as_ram_backed() {
+        assert!(crate::store::is_ram_backed(Path::new("/dev/shm")));
+        assert!(!crate::store::is_ram_backed(Path::new("/nonexistent")));
     }
 
     #[test]

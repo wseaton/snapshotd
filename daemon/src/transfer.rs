@@ -657,9 +657,9 @@ impl Destination {
 
     /// Copy chunks in through `MAP_SHARED` mappings instead of `pwrite` (which
     /// serializes on the inode lock). Intended for tmpfs/RAM-backed destinations.
-    fn mapped(mut self) -> Self {
+    fn mapped(mut self, initial_len: u64) -> Self {
         if let Self::Disk { mapped, .. } = &mut self {
-            *mapped = Some(Mutex::new(0));
+            *mapped = Some(Mutex::new(initial_len));
         }
         self
     }
@@ -808,6 +808,9 @@ pub fn receive_over(
     let written = AtomicU64::new(0);
     let names = Mutex::new(Vec::<String>::new());
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let ram_backed = crate::store::is_ram_backed(dir);
+    let direct = direct && !ram_backed;
+    let mapped = mapped || ram_backed;
     let mut reader = BufReader::new(stream.try_clone()?);
     let stream = Arc::new(Mutex::new(stream));
     let Message::Hello {
@@ -822,8 +825,13 @@ pub fn receive_over(
     let handles = files
         .iter()
         .map(|entry| {
-            Destination::create(dir, &entry.path, Some((entry.size, entry.mode)), direct)
-                .map(Arc::new)
+            let created =
+                Destination::create(dir, &entry.path, Some((entry.size, entry.mode)), direct)?;
+            Ok(Arc::new(if mapped {
+                created.mapped(entry.size)
+            } else {
+                created
+            }))
         })
         .collect::<Result<Vec<_>>>()?;
     let handles = RwLock::new(handles);
@@ -950,7 +958,7 @@ pub fn receive_over(
                         Destination::Memory(Mutex::new(BTreeMap::new()))
                     } else {
                         let created = Destination::create(dir, &path, None, direct)?;
-                        if mapped { created.mapped() } else { created }
+                        if mapped { created.mapped(0) } else { created }
                     });
                     names
                         .lock()
@@ -985,7 +993,11 @@ pub fn receive_over(
     let declared = handles.len() - names.len();
     for (index, destination) in handles.iter().enumerate() {
         match destination.as_ref() {
-            Destination::Disk { file, .. } => file.sync_all().context("sync a received file")?,
+            Destination::Disk { file, .. } => {
+                if !ram_backed {
+                    file.sync_all().context("sync a received file")?;
+                }
+            }
             Destination::Memory(chunks) => {
                 let chunks = chunks
                     .lock()

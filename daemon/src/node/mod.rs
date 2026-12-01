@@ -207,18 +207,18 @@ struct Node {
     peers: Option<Arc<Peers>>,
     /// A lock for each revision, held while its checkpoint is pulled, so
     /// pods of one revision that start together pull it once.
-    #[cfg(feature = "nixl")]
-    pulling: std::sync::Mutex<HashMap<RevisionKey, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-revision lock held while pulling from peers or capturing locally,
+    /// so pods of the same revision starting together do not duplicate work.
+    revisions: std::sync::Mutex<HashMap<RevisionKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-#[cfg(feature = "nixl")]
 impl Node {
-    fn pull_turn(&self, revision: &RevisionKey) -> Result<Arc<tokio::sync::Mutex<()>>> {
-        let mut pulling = self
-            .pulling
+    fn revision_turn(&self, revision: &RevisionKey) -> Result<Arc<tokio::sync::Mutex<()>>> {
+        let mut revisions = self
+            .revisions
             .lock()
-            .map_err(|_| anyhow::anyhow!("pull lock poisoned"))?;
-        Ok(Arc::clone(pulling.entry(revision.clone()).or_default()))
+            .map_err(|_| anyhow::anyhow!("revision lock poisoned"))?;
+        Ok(Arc::clone(revisions.entry(revision.clone()).or_default()))
     }
 }
 
@@ -610,6 +610,46 @@ async fn adopt_or_give_up(
     Err(error.context("the container starts over cold"))
 }
 
+fn plan_for(
+    store: &RevisionStore,
+    pod: &Pod,
+    class: &Class,
+    revision: &RevisionKey,
+    environment: &Environment,
+) -> Result<Plan> {
+    let recaptured = match Recaptured::of(store, environment) {
+        Ok(recaptured) => recaptured,
+        Err(error) => {
+            warn!(
+                error = %format_args!("{error:#}"),
+                "taking the revision as already recaptured"
+            );
+            Recaptured::Once
+        }
+    };
+    Ok(Plan::choose(
+        store.failed_before(),
+        Image::of(store, pod.gpus(), environment)?,
+        class.room(revision),
+        recaptured,
+    ))
+}
+
+async fn restore_from_store(
+    node: &Node,
+    pod: &Pod,
+    store: &RevisionStore,
+    image: ImageId,
+    shim: &mut ShimClient,
+) -> Result<Served> {
+    info!(%image, "restoring the revision's checkpoint");
+    let asked = Instant::now();
+    let restored = pod.restore(&store.image_dir()).await;
+    adopt_or_give_up(node, restored, pod, store, Some(image), shim).await?;
+    node.metrics.stepped(Step::Restore, asked.elapsed());
+    Ok(Served::Restored)
+}
+
 async fn bring_up(
     node: &Node,
     sandbox: &Sandbox,
@@ -644,44 +684,33 @@ async fn bring_up(
         return cold_boot_only(node, pod, shim, because).await;
     }
     let store = RevisionStore::open(&class.dir, &revision, &sandbox.uid)?;
+    if !store.failed_before()
+        && let Image::Usable(image) = Image::of(&store, pod.gpus(), &node.environment)?
+    {
+        return restore_from_store(node, pod, &store, image, shim).await;
+    }
+    let turn = node.revision_turn(&revision)?;
+    let guard = turn.lock().await;
     #[cfg(feature = "nixl")]
-    if let Some(peers) = &node.peers {
-        let turn = node.pull_turn(&revision)?;
-        let _turn = turn.lock().await;
-        if !store.image_ready() && !store.failed_before() {
-            let asked = Instant::now();
-            pull_from_peers(peers, &revision, &store).await?;
-            if store.image_ready() {
-                node.metrics.stepped(Step::Pull, asked.elapsed());
-            }
+    if let Some(peers) = &node.peers
+        && !store.image_ready()
+        && !store.failed_before()
+    {
+        let asked = Instant::now();
+        pull_from_peers(peers, &revision, &store).await?;
+        if store.image_ready() {
+            node.metrics.stepped(Step::Pull, asked.elapsed());
         }
     }
-    let recaptured = match Recaptured::of(&store, &node.environment) {
-        Ok(recaptured) => recaptured,
-        Err(error) => {
-            warn!(
-                error = %format_args!("{error:#}"),
-                "taking the revision as already recaptured"
-            );
-            Recaptured::Once
-        }
-    };
-    let plan = Plan::choose(
-        store.failed_before(),
-        Image::of(&store, pod.gpus(), &node.environment)?,
-        class.room(&revision),
-        recaptured,
-    );
-    match plan {
+    match plan_for(&store, pod, class, &revision, &node.environment)? {
         Plan::Restore(image) => {
-            info!(%image, "restoring the revision's checkpoint");
-            let asked = Instant::now();
-            let restored = pod.restore(&store.image_dir()).await;
-            adopt_or_give_up(node, restored, pod, &store, Some(image), shim).await?;
-            node.metrics.stepped(Step::Restore, asked.elapsed());
-            Ok(Served::Restored)
+            drop(guard);
+            restore_from_store(node, pod, &store, image, shim).await
         }
-        Plan::ColdBoot(because) => cold_boot_only(node, pod, shim, because).await,
+        Plan::ColdBoot(because) => {
+            drop(guard);
+            cold_boot_only(node, pod, shim, because).await
+        }
         Plan::Capture => capture(node, pod, shim, &store).await,
         Plan::Recapture(because) => {
             warn!(
@@ -888,8 +917,7 @@ async fn serve(args: Args) -> Result<()> {
         environment,
         classes,
         metrics,
-        #[cfg(feature = "nixl")]
-        pulling: std::sync::Mutex::default(),
+        revisions: std::sync::Mutex::default(),
         args,
     });
     let args = &node.args;
@@ -1597,10 +1625,24 @@ mod tests {
             metrics: Arc::new(Metrics::default()),
             #[cfg(feature = "nixl")]
             peers: None,
-            #[cfg(feature = "nixl")]
-            pulling: Mutex::default(),
+            revisions: Mutex::default(),
             args,
         }
+    }
+
+    #[test]
+    fn revision_turn_shares_a_lock_per_revision() {
+        let dir = std::env::temp_dir().join(format!("snapshotd-turn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let node = node(&dir, with_driver("580.12"));
+        let rev_a: RevisionKey = "serving/qwen/aaa".parse().unwrap();
+        let rev_b: RevisionKey = "serving/qwen/bbb".parse().unwrap();
+        let lock_a1 = node.revision_turn(&rev_a).unwrap();
+        let lock_a2 = node.revision_turn(&rev_a).unwrap();
+        let lock_b = node.revision_turn(&rev_b).unwrap();
+        assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
+        assert!(!Arc::ptr_eq(&lock_a1, &lock_b));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn pod(node: &Node) -> Pod {
