@@ -120,9 +120,7 @@ impl CaptureRecorder {
         }
 
         for &host_pid in cuda_host_pids {
-            let pod_pid = cuinterpose::namespace_pid(host_pid)
-                .map(u32::from)
-                .unwrap_or(host_pid as u32);
+            let pod_pid = cuinterpose::namespace_pid(host_pid).unwrap_or(host_pid as u32);
             let comm = Process::new(host_pid)
                 .and_then(|p| p.stat())
                 .map(|s| s.comm)
