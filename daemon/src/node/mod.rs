@@ -14,6 +14,7 @@
 //!   K pods in a row ─► condemn: remove the image, keep the evidence
 //!                      ─► the next pod pulls another image or captures one
 //! ```
+mod capture_meta;
 mod criu;
 pub mod environment;
 mod layout;
