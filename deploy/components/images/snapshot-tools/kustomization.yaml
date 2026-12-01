@@ -1,0 +1,6 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+images:
+- name: ghcr.io/wseaton/snapshotd/snapshot-tools
+  newName: ghcr.io/wseaton/snapshotd/snapshot-tools
+  newTag: main

@@ -7,7 +7,7 @@ images:
   - name: ghcr.io/wseaton/snapshotd/snapshotd
     newName: localhost/snapshotd-e2e
     newTag: dev
-  - name: ghcr.io/wseaton/snapshotd/snapshot-agent
+  - name: ghcr.io/wseaton/snapshotd/snapshot-tools
     newName: localhost/snapshotd-e2e
     newTag: dev
 patches:

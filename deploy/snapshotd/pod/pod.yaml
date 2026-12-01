@@ -26,7 +26,7 @@ spec:
         - name: exp
           mountPath: /exp
     - name: snapshot-binaries
-      image: ghcr.io/wseaton/snapshotd/snapshot-agent
+      image: ghcr.io/wseaton/snapshotd/snapshot-tools
       command: [cp, -a, /snapshot-binaries, /out/]
       resources:
         requests:
