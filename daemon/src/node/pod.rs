@@ -10,6 +10,7 @@ use tracing::{info, warn};
 
 use crate::cuda::{self, Driver, Gpu, GpuMap, GpuUuid};
 use crate::cuinterpose::{self, SharedMemory};
+use crate::metrics::Metrics;
 use crate::node::criu;
 use crate::node::environment::Environment;
 use crate::node::layout::{CUINTERPOSE, IMAGE, TOOLS, WORK};
@@ -183,12 +184,14 @@ impl Pod {
         root: PodPid,
         image: &Path,
         environment: &Environment,
+        metrics: &Metrics,
     ) -> Result<()> {
         let started = Instant::now();
         fs::create_dir_all(image.join("img"))
             .with_context(|| format!("create {}", image.display()))?;
-        step::run(
+        step::run_observed(
             Step::VllmPrepare,
+            metrics,
             control.prepare(self.options.prepare_mode, self.options.lifecycle_timeout()),
         )
         .await?;
@@ -198,8 +201,9 @@ impl Pod {
         shim.release().await?;
         if !processes.is_empty() {
             let (config, img, sharing) = (self.cuinterpose(), image.join("img"), processes.clone());
-            step::run(
+            step::run_observed(
                 Step::CuinterposePrepare,
+                metrics,
                 blocking(move || {
                     match cuinterpose::prepare_checkpoint(&config, &img, &sharing)? {
                         SharedMemory::NotShared => {
@@ -214,8 +218,9 @@ impl Pod {
             )
             .await?;
             let lock = Duration::from_secs(self.options.cuda_lock_timeout_s);
-            step::run(
+            step::run_observed(
                 Step::CudaCheckpoint,
+                metrics,
                 blocking(move || cuda::checkpoint_job(Driver::global()?, &processes, lock)),
             )
             .await?;
@@ -223,7 +228,7 @@ impl Pod {
         self.mount(image, IMAGE).await?;
         fs::create_dir_all(self.init.root(WORK)).context("create the work directory")?;
         let log = self.init.root(&format!("{WORK}/dump.log"));
-        step::run(Step::CriuDump, async {
+        step::run_observed(Step::CriuDump, metrics, async {
             criu::run(
                 criu::command(self.init, "dump")
                     .args(["-t", &root.to_string()])
@@ -238,7 +243,7 @@ impl Pod {
                 .await
         })
         .await?;
-        step::run(Step::CopySharedMemoryOut, async {
+        step::run_observed(Step::CopySharedMemoryOut, metrics, async {
             copy_tree(&self.init.root("/dev/shm"), &image.join("shm")).await?;
             fs::copy(self.init.root(SERVER_LOG), image.join("server.log"))
                 .context("copy the server's log")?;
@@ -263,18 +268,19 @@ impl Pod {
     }
 
     /// Put a server that prepared itself at startup into service.
-    pub async fn resume(&self, mut control: Control) -> Result<()> {
-        step::run(
+    pub async fn resume(&self, mut control: Control, metrics: &Metrics) -> Result<()> {
+        step::run_observed(
             Step::VllmRestore,
+            metrics,
             control.restore(self.options.lifecycle_timeout()),
         )
         .await
     }
 
-    pub async fn restore(&self, image: &Path) -> Result<PodPid> {
+    pub async fn restore(&self, image: &Path, metrics: &Metrics) -> Result<PodPid> {
         let started = Instant::now();
         let manifest = Manifest::load(image)?;
-        step::run(Step::CopySharedMemoryIn, async {
+        step::run_observed(Step::CopySharedMemoryIn, metrics, async {
             let shm = image.join("shm");
             if shm.is_dir() {
                 copy_tree(&shm, &self.init.root("/dev/shm")).await?;
@@ -313,8 +319,9 @@ impl Pod {
         )
         .await?;
         self.mount(image, IMAGE).await?;
-        step::run(
+        step::run_observed(
             Step::CriuRestore,
+            metrics,
             criu::run(
                 restore
                     .args(["-D", &format!("{IMAGE}/img"), "-W", WORK])
@@ -337,14 +344,16 @@ impl Pod {
                     "GPUs remapped, by device minor"
                 );
             }
-            step::run(
+            step::run_observed(
                 Step::CudaRestore,
+                metrics,
                 blocking(move || cuda::restore_job(Driver::global()?, &processes, &map)),
             )
             .await?;
             let (config, img) = (self.cuinterpose(), image.join("img"));
-            step::run(
+            step::run_observed(
                 Step::CuinterposeRestore,
+                metrics,
                 blocking(move || match cuinterpose::Manifest::load(&img)? {
                     Some(manifest) => {
                         manifest.verify_libraries(&config)?;
@@ -355,7 +364,7 @@ impl Pod {
             )
             .await?;
         }
-        step::run(Step::VllmRestore, async {
+        step::run_observed(Step::VllmRestore, metrics, async {
             Control::connect(self.control)
                 .await?
                 .restore(self.options.lifecycle_timeout())
