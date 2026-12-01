@@ -4,12 +4,16 @@ on:
   pull_request:
     paths:
       - images/snapshot-tools/**
+      - patches/criu/**
+      - upstream.tsv
       - deploy/components/images/snapshot-agent/**
       - .github/workflows/snapshot-tools.yaml
   push:
     branches: [main]
     paths:
       - images/snapshot-tools/**
+      - patches/criu/**
+      - upstream.tsv
       - deploy/components/images/snapshot-agent/**
       - .github/workflows/snapshot-tools.yaml
   workflow_dispatch:
@@ -53,7 +57,8 @@ jobs:
       - id: build
         uses: docker/build-push-action@v7
         with:
-          context: images/snapshot-tools
+          context: .
+          file: images/snapshot-tools/Dockerfile
           platforms: linux/amd64
           build-args: |
             AGENT_IMAGE=${{ steps.agent.outputs.image }}
