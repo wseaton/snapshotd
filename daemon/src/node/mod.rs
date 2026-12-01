@@ -38,7 +38,7 @@ use tracing::{Instrument, debug, error, info, info_span, warn};
 
 use crate::cri::{Runtime, Sandbox};
 use crate::cuda::Gpu;
-use crate::metrics::{self, How, Metrics, Step};
+use crate::metrics::{self, How, InFlightState, Metrics, Step};
 use crate::node::environment::Environment;
 use crate::node::manifest::{ImageId, Manifest, NO_IMAGE_ID, Refusal};
 use crate::node::pod::Pod;
@@ -527,10 +527,11 @@ async fn cold_boot_only(
     shim: &mut ShimClient,
     because: String,
 ) -> Result<Served> {
+    let _in_flight = node.metrics.in_flight(InFlightState::ColdBoot);
     warn!(because, "cold booting, with no checkpoint taken");
     let (_, control, state) = cold_boot(node, pod, shim).await?;
     if state == Lifecycle::Prepared {
-        pod.resume(control).await?;
+        pod.resume(control, &node.metrics).await?;
     }
     Ok(Served::ColdBooted)
 }
@@ -642,9 +643,10 @@ async fn restore_from_store(
     image: ImageId,
     shim: &mut ShimClient,
 ) -> Result<Served> {
+    let _in_flight = node.metrics.in_flight(InFlightState::Restore);
     info!(%image, "restoring the revision's checkpoint");
     let asked = Instant::now();
-    let restored = pod.restore(&store.image_dir()).await;
+    let restored = pod.restore(&store.image_dir(), &node.metrics).await;
     adopt_or_give_up(node, restored, pod, store, Some(image), shim).await?;
     node.metrics.stepped(Step::Restore, asked.elapsed());
     Ok(Served::Restored)
@@ -696,6 +698,7 @@ async fn bring_up(
         && !store.image_ready()
         && !store.failed_before()
     {
+        let _in_flight = node.metrics.in_flight(InFlightState::Pull);
         let asked = Instant::now();
         pull_from_peers(peers, &revision, &store).await?;
         if store.image_ready() {
@@ -762,6 +765,7 @@ async fn capture(
     shim: &mut ShimClient,
     store: &RevisionStore,
 ) -> Result<Served> {
+    let _in_flight = node.metrics.in_flight(InFlightState::Capture);
     info!("cold booting; this pod gives the revision its checkpoint");
     let (server, control, _) = cold_boot(node, pod, shim).await?;
     store.clear_staging()?;
@@ -769,11 +773,18 @@ async fn capture(
     let staging = store.staging_dir();
     let cycled = async {
         let asked = Instant::now();
-        pod.checkpoint(control, shim, server, staging, &node.environment)
-            .await?;
+        pod.checkpoint(
+            control,
+            shim,
+            server,
+            staging,
+            &node.environment,
+            &node.metrics,
+        )
+        .await?;
         node.metrics.stepped(Step::Checkpoint, asked.elapsed());
         let asked = Instant::now();
-        let restored = pod.restore(staging).await?;
+        let restored = pod.restore(staging, &node.metrics).await?;
         node.metrics.stepped(Step::Restore, asked.elapsed());
         Ok(restored)
     }
@@ -816,7 +827,7 @@ async fn look_after(node: &Node, sandbox: &Sandbox) -> Result<()> {
         let boot = Duration::from_secs(args.boot_timeout_s);
         let (control, state) = Control::connect_when_up(pod.control(), boot).await?;
         if state == Lifecycle::Prepared {
-            pod.resume(control).await?;
+            pod.resume(control, &node.metrics).await?;
         }
         Served::StartedEarlier
     } else {
@@ -913,7 +924,13 @@ async fn serve(args: Args) -> Result<()> {
     metrics::start(args.metrics_listen, Arc::clone(&metrics)).await?;
     let node = Arc::new(Node {
         #[cfg(feature = "nixl")]
-        peers: Peers::start(&args.peers, classes.clone(), environment.clone()).await?,
+        peers: Peers::start(
+            &args.peers,
+            classes.clone(),
+            environment.clone(),
+            Arc::clone(&metrics),
+        )
+        .await?,
         environment,
         classes,
         metrics,
@@ -927,6 +944,7 @@ async fn serve(args: Args) -> Result<()> {
         &args.runtime_socket,
         Arc::clone(&node.metrics),
     )?;
+    node.metrics.set_ready(true);
     info!(
         label = %args.label,
         classes = %node.classes,

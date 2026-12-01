@@ -20,6 +20,7 @@ use tokio::time::{Instant, sleep};
 use tracing::{debug, info, warn};
 
 use crate::lanes::Lanes;
+use crate::metrics::{Direction, Metrics, PeerOutcome};
 use crate::node::environment::Environment;
 use crate::node::manifest::{ImageId, Manifest};
 use crate::store::{Classes, RevisionKey, RevisionStore, directory_bytes};
@@ -126,6 +127,7 @@ pub struct Peers {
     place: Place,
     classes: Classes,
     environment: Environment,
+    metrics: Arc<Metrics>,
     /// One lane for each transfer this daemon can take part in at once,
     /// sending or receiving, each with its share of the registered pool.
     transfers: Lanes<Endpoint>,
@@ -139,6 +141,7 @@ impl Peers {
         args: &Args,
         classes: Classes,
         environment: Environment,
+        metrics: Arc<Metrics>,
     ) -> Result<Option<Arc<Self>>> {
         let (Some(name), Some(own_ip), Some(ca_file)) =
             (&args.peers, args.own_ip, &args.peer_ca_file)
@@ -147,6 +150,7 @@ impl Peers {
         };
         let lanes = args.transfer_lanes;
         ensure!(lanes > 0, "--transfer-lanes must be at least 1");
+        metrics.set_peer_lanes_total(lanes);
         let pool = Pool {
             slots: (args.pool.slots / lanes).max(1),
             slot_mib: args.pool.slot_mib,
@@ -158,6 +162,7 @@ impl Peers {
             }
             _ => Place::default(),
         };
+        let init_metrics = Arc::clone(&metrics);
         let peers = Arc::new(Self {
             name: name.clone(),
             own_ip,
@@ -172,12 +177,16 @@ impl Peers {
             place,
             classes,
             environment,
+            metrics,
             transfers: Lanes::start_warm(lanes, move |lane| {
+                let started = std::time::Instant::now();
                 // Keep small pages for daemon peer lanes: MADV_HUGEPAGE +
                 // MADV_POPULATE_WRITE triggers synchronous kernel THP
                 // compaction on busy/fragmented GPU nodes (observed >100s
                 // stalls holding mmap_lock during daemon startup).
-                Endpoint::new(&format!("{agent}-{lane}"), pool, false)
+                let endpoint = Endpoint::new(&format!("{agent}-{lane}"), pool, false)?;
+                init_metrics.peer_lane_initialized(started.elapsed());
+                Ok(endpoint)
             })?,
             turns: Arc::new(Semaphore::new(lanes)),
         });
@@ -218,28 +227,42 @@ impl Holder for Peers {
     }
 
     fn admit(&self, revision: &RevisionKey) -> Result<Work, Refusal> {
-        let image = self.classes.image_of(revision).ok_or(Refusal::NoImage)?;
-        let turn = Arc::clone(&self.turns)
-            .try_acquire_owned()
-            .map_err(|_| Refusal::Busy)?;
-        let (revision, transfers) = (revision.clone(), self.transfers.clone());
+        let image = self.classes.image_of(revision).ok_or_else(|| {
+            self.metrics
+                .peer_transfer(Direction::Send, PeerOutcome::NoImage, 0);
+            Refusal::NoImage
+        })?;
+        let turn = Arc::clone(&self.turns).try_acquire_owned().map_err(|_| {
+            self.metrics
+                .peer_transfer(Direction::Send, PeerOutcome::Busy, 0);
+            Refusal::Busy
+        })?;
+        let (revision, transfers, metrics) = (
+            revision.clone(),
+            self.transfers.clone(),
+            Arc::clone(&self.metrics),
+        );
         Ok(Box::new(move |tunnel: Tunnel| {
             let _turn = turn;
+            let _busy = metrics.peer_lane_busy();
             let start = std::time::Instant::now();
             let sent = image.clone();
-            transfers.run(move |endpoint| {
+            let outcome = transfers.run(move |endpoint| {
                 let Tunnel { socket, key } = tunnel;
                 transfer::send_over(socket, &sent, endpoint, Some(&key), None).map(drop)
-            })?;
-            let (seconds, bytes) = (
-                start.elapsed().as_secs_f64(),
-                directory_bytes(&image) as f64,
-            );
+            });
+            if let Err(error) = outcome {
+                metrics.peer_transfer(Direction::Send, PeerOutcome::Failed, 0);
+                return Err(error);
+            }
+            let bytes = directory_bytes(&image);
+            metrics.peer_transfer(Direction::Send, PeerOutcome::Ok, bytes);
+            let (seconds, bytes_f) = (start.elapsed().as_secs_f64(), bytes as f64);
             info!(
                 %revision,
                 seconds = %format_args!("{seconds:.2}"),
-                gb = %format_args!("{:.1}", bytes / 1e9),
-                gbit_per_s = %format_args!("{:.1}", bytes * 8.0 / 1e9 / seconds),
+                gb = %format_args!("{:.1}", bytes_f / 1e9),
+                gbit_per_s = %format_args!("{:.1}", bytes_f * 8.0 / 1e9 / seconds),
                 "sent a checkpoint to a peer"
             );
             Ok(())
@@ -328,7 +351,9 @@ impl Peers {
                     store.clear_staging()?;
                     let staging = store.staging_dir().to_path_buf();
                     let transfers = self.transfers.clone();
+                    let metrics = Arc::clone(&self.metrics);
                     let receive = move |tunnel: Tunnel| {
+                        let _busy = metrics.peer_lane_busy();
                         transfers.run(move |endpoint| {
                             let Tunnel { socket, key } = tunnel;
                             let endpoint = Some(endpoint);
@@ -348,16 +373,37 @@ impl Peers {
                     );
                     match tunnel::ask(peer, &self.identity, revision, receive).await {
                         Ok(Ok(())) => match store.publish_pulled(&self.environment, condemned)? {
-                            None => return Ok(Some(peer)),
+                            None => {
+                                let bytes = directory_bytes(&store.image_dir());
+                                self.metrics.peer_transfer(
+                                    Direction::Receive,
+                                    PeerOutcome::Ok,
+                                    bytes,
+                                );
+                                return Ok(Some(peer));
+                            }
                             Some(reason) => {
+                                self.metrics.peer_transfer(
+                                    Direction::Receive,
+                                    PeerOutcome::Failed,
+                                    0,
+                                );
                                 warn!(%peer, reason, "dropped the checkpoint pulled from a peer")
                             }
                         },
-                        Ok(Err(Refusal::Busy)) => busy = Some(peer),
+                        Ok(Err(Refusal::Busy)) => {
+                            self.metrics
+                                .peer_transfer(Direction::Receive, PeerOutcome::Busy, 0);
+                            busy = Some(peer);
+                        }
                         Ok(Err(Refusal::NoImage)) => {
+                            self.metrics
+                                .peer_transfer(Direction::Receive, PeerOutcome::NoImage, 0);
                             debug!(%peer, "the peer no longer has it")
                         }
                         Err(error) => {
+                            self.metrics
+                                .peer_transfer(Direction::Receive, PeerOutcome::Failed, 0);
                             warn!(%peer, error = %format_args!("{error:#}"), "pull failed")
                         }
                     }

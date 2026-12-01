@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
+use crate::metrics::{Metrics, Phase};
 use crate::node::report::seconds;
 
 /// One step of taking or restoring a checkpoint.
@@ -26,6 +27,21 @@ pub enum Step {
 }
 
 impl Step {
+    pub fn metric_phase(self) -> Phase {
+        match self {
+            Self::VllmPrepare => Phase::VllmPrepare,
+            Self::CuinterposePrepare => Phase::CuinterposePrepare,
+            Self::CudaCheckpoint => Phase::CudaCheckpoint,
+            Self::CriuDump => Phase::CriuDump,
+            Self::CopySharedMemoryOut => Phase::CopySharedMemoryOut,
+            Self::CopySharedMemoryIn => Phase::CopySharedMemoryIn,
+            Self::CriuRestore => Phase::CriuRestore,
+            Self::CudaRestore => Phase::CudaRestore,
+            Self::CuinterposeRestore => Phase::CuinterposeRestore,
+            Self::VllmRestore => Phase::VllmRestore,
+        }
+    }
+
     /// Whether a failure here points at the checkpoint itself rather than
     /// at the pod or the server it restores into.
     pub fn implicates_image(self) -> bool {
@@ -83,14 +99,38 @@ impl Error for StepFailed {
     }
 }
 
+#[cfg(test)]
 pub async fn run<T>(step: Step, work: impl Future<Output = Result<T>>) -> Result<T> {
+    run_inner(step, None, work).await
+}
+
+pub async fn run_observed<T>(
+    step: Step,
+    metrics: &Metrics,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    run_inner(step, Some(metrics), work).await
+}
+
+async fn run_inner<T>(
+    step: Step,
+    metrics: Option<&Metrics>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
     let started = Instant::now();
     match work.await {
         Ok(done) => {
+            let elapsed = started.elapsed();
+            if let Some(metrics) = metrics {
+                metrics.phase_completed(step.metric_phase(), elapsed);
+            }
             info!(seconds = %seconds(started), "{step}");
             Ok(done)
         }
         Err(error) => {
+            if let Some(metrics) = metrics {
+                metrics.phase_failed(step.metric_phase());
+            }
             warn!(seconds = %seconds(started), "{step} failed");
             Err(StepFailed { step, error }.into())
         }

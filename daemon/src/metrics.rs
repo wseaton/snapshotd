@@ -3,6 +3,7 @@ use std::convert::Infallible;
 use std::fmt::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -58,6 +59,41 @@ label_values! {
         #[cfg_attr(not(feature = "nixl"), allow(dead_code))]
         Pull => "pull",
     }
+    Phase {
+        VllmPrepare => "vllm_prepare",
+        CuinterposePrepare => "cuinterpose_prepare",
+        CudaCheckpoint => "cuda_checkpoint",
+        CriuDump => "criu_dump",
+        CopySharedMemoryOut => "copy_shared_memory_out",
+        CopySharedMemoryIn => "copy_shared_memory_in",
+        CriuRestore => "criu_restore",
+        CudaRestore => "cuda_restore",
+        CuinterposeRestore => "cuinterpose_restore",
+        VllmRestore => "vllm_restore",
+    }
+    Direction {
+        #[cfg_attr(not(feature = "nixl"), allow(dead_code))]
+        Send => "send",
+        #[cfg_attr(not(feature = "nixl"), allow(dead_code))]
+        Receive => "receive",
+    }
+    PeerOutcome {
+        #[cfg_attr(not(feature = "nixl"), allow(dead_code))]
+        Ok => "ok",
+        #[cfg_attr(not(feature = "nixl"), allow(dead_code))]
+        Busy => "busy",
+        #[cfg_attr(not(feature = "nixl"), allow(dead_code))]
+        NoImage => "no_image",
+        #[cfg_attr(not(feature = "nixl"), allow(dead_code))]
+        Failed => "failed",
+    }
+    InFlightState {
+        #[cfg_attr(not(feature = "nixl"), allow(dead_code))]
+        Pull => "pull",
+        Capture => "capture",
+        Restore => "restore",
+        ColdBoot => "cold_boot",
+    }
     Action {
         Snapshot => "snapshot",
         Restore => "restore",
@@ -66,6 +102,27 @@ label_values! {
         Complete => "complete",
         Failed => "failed",
     }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct Phased {
+    phase: Phase,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct Directed {
+    direction: Direction,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct PeerTransfer {
+    direction: Direction,
+    outcome: PeerOutcome,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct InFlight {
+    state: InFlightState,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -116,13 +173,27 @@ fn seconds() -> Histogram {
     Histogram::new(exponential_buckets(0.25, 2.0, 13))
 }
 
+/// 50 ms to about 3.4 minutes, for fine-grained lifecycle phases and lane init.
+fn subseconds() -> Histogram {
+    Histogram::new(exponential_buckets(0.05, 2.0, 13))
+}
+
 pub struct Metrics {
     registry: Registry,
+    ready: AtomicBool,
     pods: Family<Served, Counter>,
     pod_failures: Family<Workload, Counter>,
     condemned_images: Family<Workload, Counter>,
     abandoned_revisions: Family<Workload, Counter>,
+    in_flight_pods: Family<InFlight, Gauge>,
     step_seconds: Seconds<Stepped>,
+    phase_seconds: Seconds<Phased>,
+    phase_failures: Family<Phased, Counter>,
+    peer_transfer_bytes: Family<Directed, Counter>,
+    peer_transfers: Family<PeerTransfer, Counter>,
+    peer_lanes_busy: Gauge,
+    peer_lanes_total: Gauge,
+    peer_lane_init_seconds: Histogram,
     store_bytes: Family<Stored, Gauge>,
     store_revisions: Family<Stored, Gauge>,
     store_free_bytes: Family<Class, Gauge>,
@@ -140,11 +211,20 @@ impl Default for Metrics {
     fn default() -> Self {
         let mut metrics = Self {
             registry: Registry::with_prefix("snapshotd"),
+            ready: AtomicBool::new(false),
             pods: Family::default(),
             pod_failures: Family::default(),
             condemned_images: Family::default(),
             abandoned_revisions: Family::default(),
+            in_flight_pods: Family::default(),
             step_seconds: Family::new_with_constructor(seconds),
+            phase_seconds: Family::new_with_constructor(subseconds),
+            phase_failures: Family::default(),
+            peer_transfer_bytes: Family::default(),
+            peer_transfers: Family::default(),
+            peer_lanes_busy: Gauge::default(),
+            peer_lanes_total: Gauge::default(),
+            peer_lane_init_seconds: subseconds(),
             store_bytes: Family::default(),
             store_revisions: Family::default(),
             store_free_bytes: Family::default(),
@@ -175,9 +255,49 @@ impl Default for Metrics {
             metrics.abandoned_revisions.clone(),
         );
         registry.register(
+            "in_flight_pods",
+            "Pods currently in a bring-up phase on this node",
+            metrics.in_flight_pods.clone(),
+        );
+        registry.register(
             "step_seconds",
             "How long a cold boot, checkpoint, restore or pull took",
             metrics.step_seconds.clone(),
+        );
+        registry.register(
+            "phase_seconds",
+            "How long each checkpoint or restore sub-phase took",
+            metrics.phase_seconds.clone(),
+        );
+        registry.register(
+            "phase_failures",
+            "Failures in each checkpoint or restore sub-phase",
+            metrics.phase_failures.clone(),
+        );
+        registry.register(
+            "peer_transfer_bytes",
+            "Checkpoint bytes sent to or received from peer nodes",
+            metrics.peer_transfer_bytes.clone(),
+        );
+        registry.register(
+            "peer_transfers",
+            "Peer checkpoint transfers by direction and outcome",
+            metrics.peer_transfers.clone(),
+        );
+        registry.register(
+            "peer_lanes_busy",
+            "Peer RDMA transfer lanes currently in use",
+            metrics.peer_lanes_busy.clone(),
+        );
+        registry.register(
+            "peer_lanes_total",
+            "Total configured peer RDMA transfer lanes",
+            metrics.peer_lanes_total.clone(),
+        );
+        registry.register(
+            "peer_lane_init_seconds",
+            "Time taken to initialize and register a peer RDMA transfer lane",
+            metrics.peer_lane_init_seconds.clone(),
         );
         registry.register(
             "store_bytes",
@@ -218,7 +338,90 @@ impl Default for Metrics {
     }
 }
 
+/// RAII guard that decrements an in-flight pod gauge on drop.
+pub struct InFlightGuard<'a> {
+    metrics: &'a Metrics,
+    state: InFlightState,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.metrics
+            .in_flight_pods
+            .get_or_create(&InFlight { state: self.state })
+            .dec();
+    }
+}
+
+/// RAII guard that decrements `peer_lanes_busy` on drop.
+#[cfg_attr(not(feature = "nixl"), allow(dead_code))]
+pub struct LaneBusyGuard {
+    metrics: Arc<Metrics>,
+}
+
+impl Drop for LaneBusyGuard {
+    fn drop(&mut self) {
+        self.metrics.peer_lanes_busy.dec();
+    }
+}
+
 impl Metrics {
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::Release);
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub fn in_flight(&self, state: InFlightState) -> InFlightGuard<'_> {
+        self.in_flight_pods.get_or_create(&InFlight { state }).inc();
+        InFlightGuard {
+            metrics: self,
+            state,
+        }
+    }
+
+    pub fn phase_completed(&self, phase: Phase, took: Duration) {
+        self.phase_seconds
+            .get_or_create(&Phased { phase })
+            .observe(took.as_secs_f64());
+    }
+
+    pub fn phase_failed(&self, phase: Phase) {
+        self.phase_failures.get_or_create(&Phased { phase }).inc();
+    }
+
+    #[cfg_attr(not(feature = "nixl"), allow(dead_code))]
+    pub fn set_peer_lanes_total(&self, count: usize) {
+        self.peer_lanes_total.set(clamped(count as u64));
+    }
+
+    #[cfg_attr(not(feature = "nixl"), allow(dead_code))]
+    pub fn peer_lane_initialized(&self, took: Duration) {
+        self.peer_lane_init_seconds.observe(took.as_secs_f64());
+    }
+
+    #[cfg_attr(not(feature = "nixl"), allow(dead_code))]
+    pub fn peer_lane_busy(self: &Arc<Self>) -> LaneBusyGuard {
+        self.peer_lanes_busy.inc();
+        LaneBusyGuard {
+            metrics: Arc::clone(self),
+        }
+    }
+
+    #[cfg_attr(not(feature = "nixl"), allow(dead_code))]
+    pub fn peer_transfer(&self, direction: Direction, outcome: PeerOutcome, bytes: u64) {
+        self.peer_transfers
+            .get_or_create(&PeerTransfer { direction, outcome })
+            .inc();
+        if bytes > 0 {
+            self.peer_transfer_bytes
+                .get_or_create(&Directed { direction })
+                .inc_by(bytes);
+        }
+    }
+
     pub fn served(&self, namespace: &str, workload: &str, how: How) {
         self.pods
             .get_or_create(&Served {
@@ -313,16 +516,34 @@ impl Metrics {
         Ok(text)
     }
 
-    fn answer(&self, request: &Request<Incoming>) -> Response<Full<Bytes>> {
-        let (status, kind, body) = match (request.uri().path(), self.text()) {
-            ("/metrics", Ok(text)) => (StatusCode::OK, OPENMETRICS, text),
-            ("/metrics", Err(error)) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "text/plain",
-                format!("{error:#}\n"),
-            ),
+    fn route(&self, path: &str) -> (StatusCode, &'static str, String) {
+        match path {
+            "/metrics" => match self.text() {
+                Ok(text) => (StatusCode::OK, OPENMETRICS, text),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "text/plain",
+                    format!("{error:#}\n"),
+                ),
+            },
+            "/healthz" => (StatusCode::OK, "text/plain", "ok\n".to_string()),
+            "/readyz" => {
+                if self.is_ready() {
+                    (StatusCode::OK, "text/plain", "ok\n".to_string())
+                } else {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "text/plain",
+                        "starting\n".to_string(),
+                    )
+                }
+            }
             _ => (StatusCode::NOT_FOUND, "text/plain", String::new()),
-        };
+        }
+    }
+
+    fn answer(&self, request: &Request<Incoming>) -> Response<Full<Bytes>> {
+        let (status, kind, body) = self.route(request.uri().path());
         let mut response = Response::new(Full::new(Bytes::from(body)));
         *response.status_mut() = status;
         if let Ok(kind) = kind.parse() {
@@ -367,9 +588,14 @@ pub async fn start(address: SocketAddr, metrics: Arc<Metrics>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::metrics::{Action, How, Metrics, Outcome, Step};
+    use hyper::StatusCode;
+
+    use crate::metrics::{
+        Action, Direction, How, InFlightState, Metrics, Outcome, PeerOutcome, Phase, Step,
+    };
     use crate::store::Usage;
 
     fn usage(namespace: &str, workload: &str, bytes: u64, revisions: u64) -> Usage {
@@ -430,6 +656,46 @@ mod tests {
             r#"snapshotd_store_revisions{class="default",namespace="serving",workload="glm"} 1"#,
             r#"snapshotd_store_free_bytes{class="default"} 70"#,
             r#"snapshotd_store_free_bytes{class="shared"} 9"#,
+        ] {
+            assert!(text.contains(line), "no {line:?} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn phases_peers_in_flight_and_probes_are_reported() {
+        let metrics = Arc::new(Metrics::default());
+        assert_eq!(metrics.route("/healthz").0, StatusCode::OK);
+        assert_eq!(metrics.route("/readyz").0, StatusCode::SERVICE_UNAVAILABLE);
+        metrics.set_ready(true);
+        assert_eq!(metrics.route("/readyz").0, StatusCode::OK);
+        assert_eq!(metrics.route("/unknown").0, StatusCode::NOT_FOUND);
+
+        metrics.phase_completed(Phase::CudaRestore, Duration::from_millis(420));
+        metrics.phase_failed(Phase::CriuRestore);
+        metrics.set_peer_lanes_total(2);
+        metrics.peer_lane_initialized(Duration::from_millis(150));
+        metrics.peer_transfer(Direction::Send, PeerOutcome::Ok, 1024);
+        metrics.peer_transfer(Direction::Receive, PeerOutcome::Busy, 0);
+
+        {
+            let _in_flight = metrics.in_flight(InFlightState::Capture);
+            let _lane = metrics.peer_lane_busy();
+            let text = metrics.text().unwrap();
+            assert!(text.contains(r#"snapshotd_in_flight_pods{state="capture"} 1"#));
+            assert!(text.contains("snapshotd_peer_lanes_busy 1"));
+        }
+
+        let text = metrics.text().unwrap();
+        for line in [
+            r#"snapshotd_in_flight_pods{state="capture"} 0"#,
+            "snapshotd_peer_lanes_busy 0",
+            "snapshotd_peer_lanes_total 2",
+            "snapshotd_peer_lane_init_seconds_count 1",
+            r#"snapshotd_phase_seconds_count{phase="cuda_restore"} 1"#,
+            r#"snapshotd_phase_failures_total{phase="criu_restore"} 1"#,
+            r#"snapshotd_peer_transfer_bytes_total{direction="send"} 1024"#,
+            r#"snapshotd_peer_transfers_total{direction="send",outcome="ok"} 1"#,
+            r#"snapshotd_peer_transfers_total{direction="receive",outcome="busy"} 1"#,
         ] {
             assert!(text.contains(line), "no {line:?} in:\n{text}");
         }
