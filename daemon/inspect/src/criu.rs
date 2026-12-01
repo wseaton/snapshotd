@@ -403,12 +403,18 @@ fn read_next_payload(reader: &mut impl Read, path: &Path) -> Result<Option<Vec<u
     let len = usize::try_from(len).context("CRIU message length overflows usize")?;
     // Guard against corrupt files claiming multi-gigabyte protobuf records.
     if len > 256 * 1024 * 1024 {
-        bail!("{}: implausible protobuf message length {len}", path.display());
+        bail!(
+            "{}: implausible protobuf message length {len}",
+            path.display()
+        );
     }
     let mut payload = vec![0u8; len];
-    reader
-        .read_exact(&mut payload)
-        .with_context(|| format!("{}: truncated protobuf payload ({len} bytes)", path.display()))?;
+    reader.read_exact(&mut payload).with_context(|| {
+        format!(
+            "{}: truncated protobuf payload ({len} bytes)",
+            path.display()
+        )
+    })?;
     Ok(Some(payload))
 }
 

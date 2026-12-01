@@ -224,8 +224,9 @@ impl Command {
                 segment_gib,
                 reserve_gib,
             }) => image::hold(&images_dir, segment_gib << 30, reserve_gib << 30),
-            Self::Inspect(args) => tokio::runtime::Runtime::new()?
-                .block_on(snapshotd_inspect::cli::run(args)),
+            Self::Inspect(args) => {
+                tokio::runtime::Runtime::new()?.block_on(snapshotd_inspect::cli::run(args))
+            }
             #[cfg(feature = "nixl")]
             Self::Transfer(command) => command.run(),
         }

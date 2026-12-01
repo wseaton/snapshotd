@@ -368,7 +368,9 @@ pub fn analyze_dir(original_input: &Path, image_dir: &Path) -> Result<SnapshotRe
     let mut ghost_file_bytes = 0u64;
     let mut criu_metadata_bytes = 0u64;
     if img_dir.is_dir() {
-        for entry in fs::read_dir(&img_dir).with_context(|| format!("read {}", img_dir.display()))? {
+        for entry in
+            fs::read_dir(&img_dir).with_context(|| format!("read {}", img_dir.display()))?
+        {
             let entry = entry?;
             let meta = entry.metadata()?;
             if !meta.is_file() {
@@ -525,7 +527,11 @@ pub fn analyze_dir(original_input: &Path, image_dir: &Path) -> Result<SnapshotRe
                 });
             }
         }
-        vmas.sort_by(|a, b| b.dumped_bytes.cmp(&a.dumped_bytes).then_with(|| a.start.cmp(&b.start)));
+        vmas.sort_by(|a, b| {
+            b.dumped_bytes
+                .cmp(&a.dumped_bytes)
+                .then_with(|| a.start.cmp(&b.start))
+        });
 
         let is_cuda = cap.is_some()
             || cuinterpose_participant
@@ -828,7 +834,8 @@ pub fn probe_vma(image_dir: &Path, pid: u32, start: u64, end: u64) -> Result<Pag
 }
 
 pub fn diff(left: &SnapshotReport, right: &SnapshotReport) -> DiffReport {
-    let left_map: BTreeMap<u32, &ProcessReport> = left.processes.iter().map(|p| (p.pid, p)).collect();
+    let left_map: BTreeMap<u32, &ProcessReport> =
+        left.processes.iter().map(|p| (p.pid, p)).collect();
     let right_map: BTreeMap<u32, &ProcessReport> =
         right.processes.iter().map(|p| (p.pid, p)).collect();
     let all_pids: BTreeSet<u32> = left_map.keys().chain(right_map.keys()).copied().collect();
@@ -837,8 +844,7 @@ pub fn diff(left: &SnapshotReport, right: &SnapshotReport) -> DiffReport {
     for pid in all_pids {
         match (left_map.get(&pid), right_map.get(&pid)) {
             (Some(a), Some(b)) => {
-                let host_delta =
-                    b.host.host_dumped_bytes as i64 - a.host.host_dumped_bytes as i64;
+                let host_delta = b.host.host_dumped_bytes as i64 - a.host.host_dumped_bytes as i64;
                 let gpu_delta = b.host.gpu_dumped_bytes as i64 - a.host.gpu_dumped_bytes as i64;
                 let total_delta =
                     b.host.total_dumped_bytes as i64 - a.host.total_dumped_bytes as i64;
@@ -1106,8 +1112,18 @@ pub fn demo_report() -> SnapshotReport {
                 },
             ],
             fds: vec![
-                FdReport { fd: 4, kind: "unix-socket".into(), target: "/tmp/vllm-engine-core.sock".into(), is_nvidia: false },
-                FdReport { fd: 9, kind: "pipe".into(), target: "pipe:[worker-broadcast]".into(), is_nvidia: false },
+                FdReport {
+                    fd: 4,
+                    kind: "unix-socket".into(),
+                    target: "/tmp/vllm-engine-core.sock".into(),
+                    is_nvidia: false,
+                },
+                FdReport {
+                    fd: 9,
+                    kind: "pipe".into(),
+                    target: "pipe:[worker-broadcast]".into(),
+                    is_nvidia: false,
+                },
             ],
             ghost_files: Vec::new(),
         },
@@ -1177,7 +1193,8 @@ pub fn demo_report() -> SnapshotReport {
                         domain: "host".into(),
                         category: "dirty-library".into(),
                         perms: "rw-p".into(),
-                        path: "/usr/local/lib/python3.12/site-packages/torch/lib/libtorch_cuda.so".into(),
+                        path: "/usr/local/lib/python3.12/site-packages/torch/lib/libtorch_cuda.so"
+                            .into(),
                         pages_id: Some(pages_id),
                         pages_offset: Some(gpu_staged + host_anon),
                         in_parent: false,
@@ -1197,10 +1214,30 @@ pub fn demo_report() -> SnapshotReport {
                     },
                 ],
                 fds: vec![
-                    FdReport { fd: 12, kind: "file".into(), target: "/dev/nvidiactl".into(), is_nvidia: true },
-                    FdReport { fd: 13, kind: "file".into(), target: "/dev/nvidia-uvm".into(), is_nvidia: true },
-                    FdReport { fd: 14, kind: "file".into(), target: format!("/dev/nvidia{rank}"), is_nvidia: true },
-                    FdReport { fd: 19, kind: "unix-socket".into(), target: format!("/tmp/cuinterpose-{pid}.sock"), is_nvidia: false },
+                    FdReport {
+                        fd: 12,
+                        kind: "file".into(),
+                        target: "/dev/nvidiactl".into(),
+                        is_nvidia: true,
+                    },
+                    FdReport {
+                        fd: 13,
+                        kind: "file".into(),
+                        target: "/dev/nvidia-uvm".into(),
+                        is_nvidia: true,
+                    },
+                    FdReport {
+                        fd: 14,
+                        kind: "file".into(),
+                        target: format!("/dev/nvidia{rank}"),
+                        is_nvidia: true,
+                    },
+                    FdReport {
+                        fd: 19,
+                        kind: "unix-socket".into(),
+                        target: format!("/tmp/cuinterpose-{pid}.sock"),
+                        is_nvidia: false,
+                    },
                 ],
                 ghost_files: Vec::new(),
             },
@@ -1706,7 +1743,11 @@ fn classify_vma_refined(
         && nv.prot == 0
         && nv.end.is_multiple_of(ARENA_ALIGN)
     {
-        return ("host", "glibc-arena", Some("[glibc malloc arena]".to_string()));
+        return (
+            "host",
+            "glibc-arena",
+            Some("[glibc malloc arena]".to_string()),
+        );
     }
 
     // 5. Thread stack: preceded by a small PROT_NONE guard page (4–64 KiB)

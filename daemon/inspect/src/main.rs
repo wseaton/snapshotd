@@ -3,7 +3,10 @@ use clap::Parser;
 use snapshotd_inspect::cli::{self, InspectArgs};
 
 #[derive(Parser)]
-#[command(name = "snapshotd-inspect", about = "Inspect snapshotd CRIU + CUDA checkpoints")]
+#[command(
+    name = "snapshotd-inspect",
+    about = "Inspect snapshotd CRIU + CUDA checkpoints"
+)]
 struct Cli {
     #[command(flatten)]
     args: InspectArgs,

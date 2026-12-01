@@ -59,8 +59,16 @@ mod tests {
         .unwrap();
 
         fs::write(shm.join("vllm-ring"), vec![0u8; 8192]).unwrap();
-        fs::write(image.join("dump.log"), "(00.01) Dumping finished successfully\n").unwrap();
-        fs::write(rev.join("restores"), "11111111-2222-3333-4444-555555555555 pod/a ok\n").unwrap();
+        fs::write(
+            image.join("dump.log"),
+            "(00.01) Dumping finished successfully\n",
+        )
+        .unwrap();
+        fs::write(
+            rev.join("restores"),
+            "11111111-2222-3333-4444-555555555555 pod/a ok\n",
+        )
+        .unwrap();
 
         // pstree.img: PID 10 (host-only API server) -> PID 20 (CUDA worker)
         criu::write_messages(
@@ -221,7 +229,11 @@ mod tests {
             }],
         )
         .unwrap();
-        fs::write(img.join("pages-1.img"), vec![0x41u8; (4 * PAGE_SIZE) as usize]).unwrap();
+        fs::write(
+            img.join("pages-1.img"),
+            vec![0x41u8; (4 * PAGE_SIZE) as usize],
+        )
+        .unwrap();
 
         criu::write_messages(
             &img.join("mm-20.img"),
@@ -278,11 +290,15 @@ mod tests {
         .unwrap();
         let mut pages2 = File::create(img.join("pages-2.img")).unwrap();
         // 4 zero pages + 4 non-zero pages (first with printable marker) + 2 pages dirty .so
-        pages2.write_all(&vec![0u8; (4 * PAGE_SIZE) as usize]).unwrap();
+        pages2
+            .write_all(&vec![0u8; (4 * PAGE_SIZE) as usize])
+            .unwrap();
         let mut non_zero = vec![0x2au8; (4 * PAGE_SIZE) as usize];
         non_zero[..24].copy_from_slice(b"CUDA_CHECKPOINT_MARKER!!");
         pages2.write_all(&non_zero).unwrap();
-        pages2.write_all(&vec![0x55u8; (2 * PAGE_SIZE) as usize]).unwrap();
+        pages2
+            .write_all(&vec![0x55u8; (2 * PAGE_SIZE) as usize])
+            .unwrap();
 
         criu::write_messages(
             &img.join("stats-dump"),
@@ -374,17 +390,25 @@ mod tests {
 
         let cuda_proc = r.processes.iter().find(|p| p.pid == 20).unwrap();
         assert!(cuda_proc.is_cuda);
-        assert_eq!(cuda_proc.gpu.as_ref().unwrap().attribution_source, "capture");
+        assert_eq!(
+            cuda_proc.gpu.as_ref().unwrap().attribution_source,
+            "capture"
+        );
         assert_eq!(cuda_proc.host.gpu_dumped_bytes, 8 * PAGE_SIZE);
         assert_eq!(cuda_proc.host.host_dumped_bytes, 2 * PAGE_SIZE);
 
         // Live page probe on the GPU-staged VMA
-        let probe = report::probe_vma(image_dir.as_ref().unwrap(), 20, 0x2000_0000, 0x2000_8000)
-            .unwrap();
+        let probe =
+            report::probe_vma(image_dir.as_ref().unwrap(), 20, 0x2000_0000, 0x2000_8000).unwrap();
         assert_eq!(probe.dumped_bytes, 8 * PAGE_SIZE);
         assert_eq!(probe.zero_pages, 4);
         assert_eq!(probe.non_zero_pages, 4);
-        assert!(probe.strings.iter().any(|s| s.contains("CUDA_CHECKPOINT_MARKER")));
+        assert!(
+            probe
+                .strings
+                .iter()
+                .any(|s| s.contains("CUDA_CHECKPOINT_MARKER"))
+        );
 
         // Standalone HTML embeds the report safely
         let html = server::render_standalone_html(&r).unwrap();

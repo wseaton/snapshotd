@@ -97,14 +97,13 @@ impl CaptureRecorder {
                                 UsedGpuMemory::Used(bytes) => bytes,
                                 UsedGpuMemory::Unavailable => 0,
                             };
-                            attachments_by_host_pid
-                                .entry(host_pid)
-                                .or_default()
-                                .push(GpuProcessAttachment {
+                            attachments_by_host_pid.entry(host_pid).or_default().push(
+                                GpuProcessAttachment {
                                     gpu_minor: gpu.minor,
                                     gpu_uuid: info.uuid.clone(),
                                     vram_bytes,
-                                });
+                                },
+                            );
                         }
                     }
                 }
@@ -144,9 +143,7 @@ impl CaptureRecorder {
                 for record in records {
                     match record {
                         Record::Allocation {
-                            shared: true,
-                            size,
-                            ..
+                            shared: true, size, ..
                         } => {
                             self.shared_allocations.push(CudaSharedAllocation {
                                 kind: "Allocation".to_string(),
@@ -173,7 +170,9 @@ impl CaptureRecorder {
                 host_pid,
                 comm,
                 cmdline,
-                attachments: attachments_by_host_pid.remove(&host_pid).unwrap_or_default(),
+                attachments: attachments_by_host_pid
+                    .remove(&host_pid)
+                    .unwrap_or_default(),
                 host_anon_before_bytes,
                 host_anon_after_bytes: host_anon_before_bytes,
                 staged_vmas: Vec::new(),
@@ -231,12 +230,7 @@ fn read_anon_smaps(host_pid: i32) -> BTreeMap<(u64, u64), u64> {
         return out;
     };
     for map in smaps {
-        let anon = map
-            .extension
-            .map
-            .get("Anonymous")
-            .copied()
-            .unwrap_or(0);
+        let anon = map.extension.map.get("Anonymous").copied().unwrap_or(0);
         if anon > 0 {
             out.insert(map.address, anon);
         }

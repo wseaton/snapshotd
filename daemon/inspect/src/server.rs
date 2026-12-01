@@ -119,7 +119,9 @@ fn handle(req: Request<Incoming>, state: &ServerState) -> Response<Full<Bytes>> 
             };
             match report::probe_vma(image_dir, pid, start, end) {
                 Ok(probe) => json_response(StatusCode::OK, &probe),
-                Err(error) => text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}")),
+                Err(error) => {
+                    text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}"))
+                }
             }
         }
         _ => text_response(StatusCode::NOT_FOUND, "not found"),
