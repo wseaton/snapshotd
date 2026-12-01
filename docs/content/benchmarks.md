@@ -246,8 +246,32 @@ as a 32-bit field, so it cannot keep a 128 GiB region (from its source, not run)
 ## The daemon
 
 `snapshotd node` as a DaemonSet, Qwen3-8B TP=1 unless noted, weights released and reloaded from the
-model volume. Times are
-pod creation to Ready.
+model volume.
+
+### InfiniBand peer pull and phase breakdown
+
+Two 8x H200 ConnectX-7 nodes in one InfiniBand leaf group, `Deployment` scaled from 1 to 3
+replicas, 5.7 GB checkpoint encrypted in transit (AES-256-GCM). Timings come from the daemon's
+`/metrics` histograms (`snapshotd_step_seconds` and `snapshotd_phase_seconds`):
+
+![Seconds to bring up a Qwen3-8B TP=1 replica under snapshotd](../img/daemon-bringup.svg)
+
+| Path | Pull | CRIU + CUDA + remap | vLLM reload | Restore total | Serving |
+| --- | --- | --- | --- | --- | --- |
+| Cold boot (first replica) | | | | | 49.1 s |
+| Same-node restore (GPU remapped) | | 2.3 s | 2.7 s | 5.0 s | 6.2 s |
+| Cross-node restore (IB peer pull, GPU remapped) | 2.2 s | 4.9 s | 3.0 s | 7.9 s | 10.4 s |
+
+Pre-warming RDMA lanes in the background keeps daemon startup around 1.1 to 1.2 s while taking lane
+registration off the peer-pull critical path. Pipelining sender read and encrypt over InfiniBand
+cuts the 5.7 GB transfer in half compared to TCP:
+
+![Cross-node 5.7 GB checkpoint pull time and throughput](../img/peer-pull.svg)
+
+### Earlier daemon runs
+
+Measured on the earlier vLLM base over TCP (`UCX_TLS=tcp,cuda_copy`). Times are pod creation to
+Ready:
 
 | Run | First replica | Later, same node | Later, other node | Pull |
 | --- | --- | --- | --- | --- |
