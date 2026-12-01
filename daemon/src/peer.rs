@@ -173,7 +173,11 @@ impl Peers {
             classes,
             environment,
             transfers: Lanes::start_warm(lanes, move |lane| {
-                Endpoint::new(&format!("{agent}-{lane}"), pool, true)
+                // Keep small pages for daemon peer lanes: MADV_HUGEPAGE +
+                // MADV_POPULATE_WRITE triggers synchronous kernel THP
+                // compaction on busy/fragmented GPU nodes (observed >100s
+                // stalls holding mmap_lock during daemon startup).
+                Endpoint::new(&format!("{agent}-{lane}"), pool, false)
             })?,
             turns: Arc::new(Semaphore::new(lanes)),
         });
