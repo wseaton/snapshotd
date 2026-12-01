@@ -432,16 +432,32 @@ pub fn send_over(
                 let (read_ns, rdma_ns, encrypted) = (&read_ns, &rdma_ns, &encrypted);
                 scope.spawn(move || -> Result<()> {
                     let mut cipher = key.map(|_| WorkerCipher::new()).transpose()?;
+                    let mut pending_ack: Option<(u64, serde_json::Value)> = None;
                     loop {
                         let next = jobs
                             .lock()
                             .map_err(|_| anyhow!("job queue lock poisoned"))?
                             .next();
-                        let Some(job) = next else { return Ok(()) };
+                        let Some(job) = next else {
+                            if let Some((sent_at, prev_args)) = pending_ack.take() {
+                                acked
+                                    .recv()
+                                    .map_err(|_| anyhow!("the receiver stopped acknowledging"))?;
+                                trace.span(
+                                    "receiver write and ack",
+                                    slot as u64,
+                                    sent_at,
+                                    prev_args,
+                                );
+                            }
+                            return Ok(());
+                        };
                         let read = Instant::now();
                         let read_at = trace::now();
-                        // SAFETY: this worker is the only user of its slot,
-                        // and the endpoint outlives the scope.
+                        // SAFETY: once the previous RDMA write completed (`written.recv()`),
+                        // the local slot is no longer read by the HCA and belongs exclusively
+                        // to this worker, allowing read + encrypt to overlap with the remote
+                        // decrypt + write + ack of the previous chunk.
                         let buffer = unsafe { slots.slice_mut(slot, job.len) };
                         handles[job.file]
                             .read_exact_at(buffer, job.offset)
@@ -457,6 +473,12 @@ pub fn send_over(
                         let args =
                             json!({ "file": job.file, "offset": job.offset, "bytes": job.len });
                         trace.span("disk read", slot as u64, read_at, args.clone());
+                        if let Some((sent_at, prev_args)) = pending_ack.take() {
+                            acked
+                                .recv()
+                                .map_err(|_| anyhow!("the receiver stopped acknowledging"))?;
+                            trace.span("receiver write and ack", slot as u64, sent_at, prev_args);
+                        }
                         let rdma = Instant::now();
                         let rdma_at = trace::now();
                         post_tx
@@ -478,10 +500,7 @@ pub fn send_over(
                                 tag,
                             },
                         )?;
-                        acked
-                            .recv()
-                            .map_err(|_| anyhow!("the receiver stopped acknowledging"))?;
-                        trace.span("receiver write and ack", slot as u64, sent_at, args);
+                        pending_ack = Some((sent_at, args));
                     }
                 })
             })
@@ -542,28 +561,50 @@ fn drive_transfers(
     written: Vec<Sender<()>>,
 ) -> Result<()> {
     let args = backend_args(&endpoint.backend)?;
-    let mut in_flight: BTreeMap<usize, XferRequest> = BTreeMap::new();
+    let mut in_flight: Vec<Option<XferRequest>> = (0..slots.count).map(|_| None).collect();
+    let mut in_flight_count = 0usize;
     let mut workers_done = false;
+    let mut idle_polls = 0u32;
+
+    let post_slot = |slot: usize,
+                     len: usize,
+                     in_flight: &mut [Option<XferRequest>],
+                     in_flight_count: &mut usize|
+     -> Result<()> {
+        let mut source =
+            XferDescList::new(MemType::Dram).map_err(|e| anyhow!("source descriptors: {e}"))?;
+        source.add_desc(slots.address(slot), len, 0);
+        let mut target =
+            XferDescList::new(MemType::Dram).map_err(|e| anyhow!("target descriptors: {e}"))?;
+        target.add_desc(remote[slot], len, 0);
+        let request = endpoint
+            .agent
+            .create_xfer_req(XferOp::Write, &source, &target, peer, Some(&args))
+            .map_err(|e| anyhow!("create the transfer for slot {slot}: {e}"))?;
+        endpoint
+            .agent
+            .post_xfer_req(&request, Some(&args))
+            .map_err(|e| anyhow!("post the transfer for slot {slot}: {e}"))?;
+        in_flight[slot] = Some(request);
+        *in_flight_count += 1;
+        Ok(())
+    };
+
     loop {
         let mut progressed = false;
+        if in_flight_count == 0 && !workers_done {
+            match posts.recv() {
+                Ok((slot, len)) => {
+                    post_slot(slot, len, &mut in_flight, &mut in_flight_count)?;
+                    progressed = true;
+                }
+                Err(_) => workers_done = true,
+            }
+        }
         loop {
             match posts.try_recv() {
                 Ok((slot, len)) => {
-                    let mut source = XferDescList::new(MemType::Dram)
-                        .map_err(|e| anyhow!("source descriptors: {e}"))?;
-                    source.add_desc(slots.address(slot), len, 0);
-                    let mut target = XferDescList::new(MemType::Dram)
-                        .map_err(|e| anyhow!("target descriptors: {e}"))?;
-                    target.add_desc(remote[slot], len, 0);
-                    let request = endpoint
-                        .agent
-                        .create_xfer_req(XferOp::Write, &source, &target, peer, Some(&args))
-                        .map_err(|e| anyhow!("create the transfer for slot {slot}: {e}"))?;
-                    endpoint
-                        .agent
-                        .post_xfer_req(&request, Some(&args))
-                        .map_err(|e| anyhow!("post the transfer for slot {slot}: {e}"))?;
-                    in_flight.insert(slot, request);
+                    post_slot(slot, len, &mut in_flight, &mut in_flight_count)?;
                     progressed = true;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -573,27 +614,32 @@ fn drive_transfers(
                 }
             }
         }
-        let mut landed = Vec::new();
-        for (&slot, request) in &in_flight {
+        for (slot, entry) in in_flight.iter_mut().enumerate() {
+            let Some(request) = entry.as_ref() else {
+                continue;
+            };
             let status = endpoint
                 .agent
                 .get_xfer_status(request)
                 .map_err(|e| anyhow!("transfer for slot {slot}: {e}"))?;
             if status.is_success() {
-                landed.push(slot);
+                *entry = None;
+                in_flight_count -= 1;
+                written[slot]
+                    .send(())
+                    .map_err(|_| anyhow!("the worker for slot {slot} stopped"))?;
+                progressed = true;
             }
         }
-        for slot in landed {
-            in_flight.remove(&slot);
-            written[slot]
-                .send(())
-                .map_err(|_| anyhow!("the worker for slot {slot} stopped"))?;
-            progressed = true;
-        }
-        if workers_done && in_flight.is_empty() {
+        if workers_done && in_flight_count == 0 {
             return Ok(());
         }
-        if !progressed {
+        if progressed {
+            idle_polls = 0;
+        } else if idle_polls < 8 {
+            idle_polls += 1;
+            std::thread::yield_now();
+        } else {
             std::thread::sleep(Duration::from_micros(50));
         }
     }
