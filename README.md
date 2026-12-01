@@ -21,6 +21,12 @@ target node's RAM while it is being taken.
 | The same, weights from the model volume | 166.1 s | 42.9 to 101.5 s |
 | gpt-oss-120b, TP=4, two nodes, 106 GB checkpoint | 72.5 s | 17.2 to 18.6 s |
 | Qwen3-8B, TP=4, one node, onto other GPUs | 48.8 s | 8.0 s |
+| Qwen3-8B, TP=1, `snapshotd node`, same node / cross-node IB peer pull | 49.1 s | 5.0 s / 10.1 s |
+
+Under `snapshotd node` with InfiniBand peer pulls (`Qwen3-8B`, TP=1 on H200, 5.7 GB checkpoint
+transferred at 20.8 Gbit/s):
+
+![Seconds to bring up a Qwen3-8B TP=1 replica under snapshotd](docs/static/img/daemon-bringup.svg)
 
 Setup and every other number: [benchmarks](https://wseaton.github.io/snapshotd/benchmarks/).
 These were measured on an earlier vLLM base. The patches now sit on vLLM main, where expert

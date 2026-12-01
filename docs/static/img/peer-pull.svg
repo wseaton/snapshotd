@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 154" width="760" height="154" role="img" aria-label="Cross-node 5.7 GB checkpoint pull time and throughput">
+<style>
+text { font: 13px -apple-system, system-ui, "Segoe UI", sans-serif; fill: #0b0b0b; }
+.muted, .label { fill: #6f6e69; font-size: 12.5px; } .value { font-weight: 650; }
+@media (prefers-color-scheme: dark) { text { fill: #f0efec; } .muted, .label { fill: #a3a29b; } }
+</style>
+<text x="0" y="24" class="label">TCP (UCX_TLS=tcp,cuda_copy)</text>
+<rect x="0.0" y="30" width="584.8" height="16" rx="4" fill="#b9b8b2"/>
+<text x="592.3" y="43" class="value">4.95 s  (9.2 Gbit/s)</text>
+<text x="0" y="70" class="label">InfiniBand, lazy RDMA lane init</text>
+<rect x="0.0" y="76" width="473.5" height="16" rx="4" fill="#7a5cd6"/>
+<text x="481.0" y="89" class="value">4.01 s  (11.4 Gbit/s)</text>
+<text x="0" y="116" class="label">InfiniBand, prewarmed lanes + pipelined RDMA</text>
+<rect x="0.0" y="122" width="257.9" height="16" rx="4" fill="#1baf7a"/>
+<text x="265.4" y="135" class="value">2.19 s  (20.8 Gbit/s)</text>
+</svg>
