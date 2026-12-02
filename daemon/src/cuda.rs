@@ -81,11 +81,18 @@ pub struct Driver {
 }
 
 fn check(call: &str, pid: i32, result: CUresult) -> Result<()> {
-    ensure!(
-        result == CUresult::CUDA_SUCCESS,
-        "{call} for pid {pid}: {result:?}"
-    );
-    Ok(())
+    if result == CUresult::CUDA_SUCCESS {
+        return Ok(());
+    }
+    let detail = if pid > 0 {
+        match fs::read_to_string(format!("/proc/{pid}/comm")) {
+            Ok(comm) => format!(" (comm={})", comm.trim()),
+            Err(_) => " (process not found in /proc)".to_string(),
+        }
+    } else {
+        String::new()
+    };
+    anyhow::bail!("{call} for pid {pid}{detail}: {result:?}");
 }
 
 impl Driver {
@@ -389,6 +396,21 @@ fn cgroup_v2_path(content: &str) -> Option<&str> {
         .filter(|path| !path.is_empty() && path.starts_with('/'))
 }
 
+/// Parse a `cgroup.procs` listing, excluding `self_pid` so `snapshotd` never
+/// returns itself when run inside the target container's cgroup.
+fn parse_cgroup_procs(text: &str, root: i32, self_pid: i32) -> Option<Vec<i32>> {
+    let pids: Vec<i32> = text
+        .lines()
+        .filter_map(|line| line.trim().parse::<i32>().ok())
+        .filter(|&pid| pid != self_pid)
+        .collect();
+    if pids.contains(&root) {
+        Some(pids)
+    } else {
+        None
+    }
+}
+
 /// Read all PIDs in the same cgroup v2 as `root`, if accessible.
 /// Unlike walking `/proc/<pid>/task/*/children`, reading `cgroup.procs` is
 /// atomic with respect to thread creation and process forks.
@@ -397,15 +419,7 @@ fn cgroup_pids(root: i32) -> Option<Vec<i32>> {
     let rel = cgroup_v2_path(&cgroup)?.trim_start_matches('/');
     let procs = Path::new("/sys/fs/cgroup").join(rel).join("cgroup.procs");
     let text = fs::read_to_string(procs).ok()?;
-    let pids: Vec<i32> = text
-        .lines()
-        .filter_map(|line| line.trim().parse::<i32>().ok())
-        .collect();
-    if pids.contains(&root) {
-        Some(pids)
-    } else {
-        None
-    }
+    parse_cgroup_procs(&text, root, std::process::id() as i32)
 }
 
 /// Return all PIDs belonging to `root`'s container: reads cgroup v2
@@ -867,5 +881,15 @@ mod tests {
         child.wait().unwrap();
         assert_eq!(tree.first(), Some(&(std::process::id() as i32)));
         assert!(tree.contains(&child_pid), "{tree:?}");
+    }
+
+    #[test]
+    fn parse_cgroup_procs_excludes_self_pid() {
+        let procs = "1\n17299\n17532\n21849\n";
+        assert_eq!(
+            parse_cgroup_procs(procs, 17299, 21849),
+            Some(vec![1, 17299, 17532])
+        );
+        assert_eq!(parse_cgroup_procs(procs, 99999, 21849), None);
     }
 }

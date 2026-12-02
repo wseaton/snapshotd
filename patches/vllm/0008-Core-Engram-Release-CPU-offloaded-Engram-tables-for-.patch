@@ -1,0 +1,294 @@
+From cddb50c09bc3c03509244113594871a757c49f28 Mon Sep 17 00:00:00 2001
+From: Will Eaton <weaton@redhat.com>
+Date: Tue, 1 Dec 2026 21:10:27 -0500
+Subject: [PATCH] [Core][Engram] Release CPU-offloaded Engram tables for a
+ process checkpoint
+
+When checkpoint_release_weights is enabled, back private CPU-offloaded
+Engram tables with anonymous mmap + cudaHostRegister (_MmapPinnedStorage)
+instead of PyTorch's CachingHostAllocator so discard(tags=('weights',))
+can call cudaHostUnregister + MADV_DONTNEED to drop the physical pages
+before CRIU dump while preserving the virtual address, and wake_up() can
+re-pin the mapping at the same VA before reload_weights() repopulates it.
+
+Signed-off-by: Will Eaton <weaton@redhat.com>
+---
+ vllm/models/deepseek_v41/common/engram.py | 188 +++++++++++++++++-----
+ vllm/v1/worker/gpu_worker.py              |  22 +++
+ 2 files changed, 170 insertions(+), 40 deletions(-)
+
+diff --git a/vllm/models/deepseek_v41/common/engram.py b/vllm/models/deepseek_v41/common/engram.py
+index 4bea4a975e..8cad2c0402 100644
+--- a/vllm/models/deepseek_v41/common/engram.py
++++ b/vllm/models/deepseek_v41/common/engram.py
+@@ -25,7 +25,7 @@ import sys
+ import tempfile
+ import weakref
+ from collections.abc import Callable
+-from contextlib import ExitStack
++from contextlib import ExitStack, suppress
+ 
+ import numpy as np
+ import torch
+@@ -954,41 +954,109 @@ def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
+     return error is None
+ 
+ 
++class _MmapPinnedStorage:
++    """Private anonymous mmap pinned with CUDA that can be released across a
++    process checkpoint (`cudaHostUnregister` + `MADV_DONTNEED`) and re-pinned
++    at the exact same virtual address on restore."""
++
++    def __init__(
++        self,
++        mapping: mmap.mmap,
++        owner: np.ndarray,
++        tensor: torch.Tensor,
++        pointer: int,
++        num_bytes: int,
++        use_thp: bool,
++    ) -> None:
++        self._mapping = mapping
++        self._owner = owner
++        self.tensor = tensor
++        self._pointer = pointer
++        self.num_bytes = num_bytes
++        self._use_thp = use_thp
++        self._state = [True]
++        finalizer = weakref.finalize(
++            owner, self._cleanup, mapping, pointer, self._state
++        )
++        finalizer.atexit = False  # type: ignore[misc]
++
++    @staticmethod
++    def _cleanup(mapping: mmap.mmap, pointer: int, state: list[bool]) -> None:
++        if state[0]:
++            state[0] = False
++            DPSharedEngramStorage._unregister(mapping, pointer)
++        else:
++            mapping.close()
++
++    @classmethod
++    def allocate(
++        cls, num_bytes: int, *, use_thp: bool = True
++    ) -> "_MmapPinnedStorage | None":
++        if sys.platform != "linux":
++            return None
++        try:
++            mapping = mmap.mmap(
++                -1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
++            )
++            if use_thp:
++                mapping.madvise(mmap.MADV_HUGEPAGE)
++        except OSError as exc:
++            logger.warning(
++                "Engram mmap allocation failed (%s); using pinned memory.", exc
++            )
++            return None
++
++        owner = np.frombuffer(mapping, dtype=np.uint8)
++        # Fault pages in before CUDA pins them so they can be backed by 2 MiB THPs.
++        stride = 2 * 1024 * 1024 if use_thp else mmap.PAGESIZE
++        owner[::stride] = 0
++        tensor = torch.from_numpy(owner)
++        pointer = tensor.data_ptr()
++        result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
++        if result.value != 0:
++            logger.warning(
++                "Engram cudaHostRegister failed (%s); using pinned memory.", result
++            )
++            mapping.close()
++            return None
++        storage = cls(mapping, owner, tensor, pointer, num_bytes, use_thp)
++        if not tensor.is_pinned():
++            logger.warning(
++                "CUDA did not recognize Engram registration; using pinned memory."
++            )
++            storage.release()
++            return None
++        return storage
++
++    def release(self) -> int:
++        if not self._state[0]:
++            return 0
++        result = torch.cuda.cudart().cudaHostUnregister(self._pointer)
++        if result.value != 0:
++            raise RuntimeError(f"Engram cudaHostUnregister failed: {result}")
++        self._state[0] = False
++        self._mapping.madvise(mmap.MADV_DONTNEED)
++        return self.num_bytes
++
++    def restore(self) -> int:
++        if self._state[0]:
++            return 0
++        if self._use_thp and sys.platform == "linux":
++            with suppress(OSError):
++                self._mapping.madvise(mmap.MADV_HUGEPAGE)
++        stride = 2 * 1024 * 1024 if self._use_thp else mmap.PAGESIZE
++        self._owner[::stride] = 0
++        result = torch.cuda.cudart().cudaHostRegister(self._pointer, self.num_bytes, 0)
++        if result.value != 0:
++            raise RuntimeError(f"Engram cudaHostRegister on restore failed: {result}")
++        self._state[0] = True
++        return self.num_bytes
++
++
+ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
+     """Register prefaulted huge pages, or return None for pinned-memory fallback."""
+-    if sys.platform != "linux":
+-        return None
+-    try:
+-        mapping = mmap.mmap(-1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+-        mapping.madvise(mmap.MADV_HUGEPAGE)
+-    except OSError as exc:
+-        logger.warning(
+-            "Engram huge-page allocation failed (%s); using pinned memory.", exc
+-        )
+-        return None
+-
+-    owner = np.frombuffer(mapping, dtype=np.uint8)
+-    # Fault the pages in before CUDA pins them, so they can be huge.
+-    owner[:: mmap.PAGESIZE] = 0
+-    tensor = torch.from_numpy(owner)
+-    pointer = tensor.data_ptr()
+-    result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
+-    if result.value != 0:
+-        logger.warning(
+-            "Engram cudaHostRegister failed (%s); using pinned memory.", result
+-        )
+-        return None
+-    # Tensor views retain owner; its finalizer retains mapping until unregister.
+-    finalizer = weakref.finalize(
+-        owner, DPSharedEngramStorage._unregister, mapping, pointer
+-    )
+-    finalizer.atexit = False  # type: ignore[misc]
+-    if not tensor.is_pinned():
+-        logger.warning(
+-            "CUDA did not recognize Engram registration; using pinned memory."
+-        )
+-        return None
+-    return tensor
++    storage = _MmapPinnedStorage.allocate(num_bytes, use_thp=True)
++    return storage.tensor if storage is not None else None
+ 
+ 
+ class ParallelEngramEmbedding(nn.Module):
+@@ -1005,6 +1073,7 @@ class ParallelEngramEmbedding(nn.Module):
+         _engram_head_shard_weight_loader
+     )
+     _shared_memory: DPSharedEngramStorage | None = None
++    _host_storage: _MmapPinnedStorage | None = None
+     _packed: torch.Tensor | None = None
+     packed_fp4: bool = False
+ 
+@@ -1185,15 +1254,33 @@ class ParallelEngramEmbedding(nn.Module):
+             self._weight_loader = storage.load_weight
+             return storage.weight, storage.weight_scale_inv
+         # pin_memory rounds up to a power of two. ROCm pins huge pages either way.
+-        if self.use_thp or current_platform.is_rocm():
++        # checkpoint_release_weights also uses mmap-backed pinned storage so
++        # prepare can unregister + MADV_DONTNEED the table without keeping it in
++        # PyTorch's CachingHostAllocator free list.
++        release_weights = False
++        try:
++            vllm_config = get_current_vllm_config()
++            release_weights = bool(
++                vllm_config.model_config
++                and vllm_config.model_config.checkpoint_release_weights
++            )
++        except Exception:
++            release_weights = False
++        if self.use_thp or current_platform.is_rocm() or release_weights:
+             weight_bytes = self.part_num_embeddings * self.row_bytes
+             scale_bytes = self.part_num_embeddings * scale_dim
+-            packed = _allocate_huge_page_storage(weight_bytes + scale_bytes)
+-            if packed is not None:
+-                self._packed = packed
++            host_storage = _MmapPinnedStorage.allocate(
++                weight_bytes + scale_bytes,
++                use_thp=self.use_thp or current_platform.is_rocm() or release_weights,
++            )
++            if host_storage is not None:
++                self._host_storage = host_storage
++                self._packed = host_storage.tensor
+                 return (
+-                    packed[:weight_bytes].view(weight_dtype).view(-1, self.row_bytes),
+-                    packed[weight_bytes:].view(-1, scale_dim),
++                    host_storage.tensor[:weight_bytes]
++                    .view(weight_dtype)
++                    .view(-1, self.row_bytes),
++                    host_storage.tensor[weight_bytes:].view(-1, scale_dim),
+                 )
+         # Model initialization may be inside a CUDA device context.
+         return (
+@@ -1222,6 +1309,27 @@ class ParallelEngramEmbedding(nn.Module):
+         torch.accelerator.synchronize()
+         self._peer_group.barrier()
+ 
++    def release_cpu_weights(self) -> int:
++        """Unregister and drop physical pages of the CPU-offloaded Engram table
++        before a process checkpoint so CRIU does not dump it."""
++        if self._host_storage is None:
++            return 0
++        freed = self._host_storage.release()
++        self._view_src = None
++        self._views = None
++        self._skip_layerwise_reload = False
++        return freed
++
++    def restore_cpu_weights(self) -> int:
++        """Re-register the CPU-offloaded Engram table with CUDA at its original
++        virtual address before reload_weights populates it."""
++        if self._host_storage is None:
++            return 0
++        restored = self._host_storage.restore()
++        self._view_src = None
++        self._views = None
++        return restored
++
+     def collapse_huge_pages(self) -> None:
+         """Best-effort MADV_COLLAPSE (Linux >= 6.1) of pages that faulted small."""
+         if self._packed is None:
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index a6e6a5ce76..6e9ce10aa7 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -409,6 +409,18 @@ class Worker(WorkerBase):
+     def wake_up(self, tags: list[str] | None = None) -> None:
+         self.sleep_mode_backend.resume(tags)
+         self._sleeping_tags = set() if tags is None else self._sleeping_tags - set(tags)
++        wake_weights = tags is None or "weights" in tags
++        if wake_weights:
++            restored_cpu = 0
++            for module in self.model_runner.model.modules():
++                restore_fn = getattr(module, "restore_cpu_weights", None)
++                if restore_fn is not None:
++                    restored_cpu += restore_fn()
++            if restored_cpu:
++                logger.info(
++                    "Restored %s GiB of CPU-offloaded weight tables.",
++                    format_gib(restored_cpu),
++                )
+         wake_kv_cache = tags is None or "kv_cache" in tags
+         # Back the extensible KV cache before the connector re-registers it.
+         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
+@@ -436,6 +448,16 @@ class Worker(WorkerBase):
+                 self._discardable_parameters(self.model_runner.model, keep_draft=True),
+                 tags=("weights",),
+             )
++            freed_cpu = 0
++            for module in self.model_runner.model.modules():
++                release_fn = getattr(module, "release_cpu_weights", None)
++                if release_fn is not None:
++                    freed_cpu += release_fn()
++            if freed_cpu:
++                logger.info(
++                    "Released %s GiB of CPU-offloaded weight tables.",
++                    format_gib(freed_cpu),
++                )
+             tags = tuple(tag for tag in tags if tag != "weights")
+             if not tags:
+                 return
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,5 +1,5 @@
 # project	upstream repository	base commit	fork branch with the patches applied
 vllm	https://github.com/vllm-project/vllm	f2f9edcac30d128bc090a3c032e4ba125716a641	https://github.com/wseaton/vllm/tree/checkpoint-patchset-main
-modelexpress	https://github.com/ai-dynamo/modelexpress	8b2e87871eef3c298b37e5d904b4db75e3256914	https://github.com/wseaton/modelexpress/tree/restore-pod-identity
+modelexpress	https://github.com/ai-dynamo/modelexpress	8cab4d9b30cf3d9946244d6ec702256310c6be91	https://github.com/wseaton/modelexpress/tree/restore-pod-identity
 dynamo-snapshot	https://github.com/ai-dynamo/snapshot	bc9d2161d2a7f203551e5b7e237defd90b1e9aa1	-
 criu	https://github.com/checkpoint-restore/criu	1a9358578d6631ffa06f2280d075f294ed2a0a60	-
