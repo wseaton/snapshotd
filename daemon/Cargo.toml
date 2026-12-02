@@ -26,7 +26,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 k8s-openapi = { version = "0.29", features = ["v1_35"], optional = true }
-kube = { version = "5", default-features = false, features = ["client", "openssl-tls"], optional = true }
+kube = { version = "5.2", default-features = false, features = ["client", "openssl-tls"], optional = true }
 libc = "0.2"
 libloading = "0.9"
 nixl-sys = { git = "https://github.com/wseaton/nixl", rev = "b61a2ab9bc29149582d147a28849ae20dc9d1caa", optional = true }
