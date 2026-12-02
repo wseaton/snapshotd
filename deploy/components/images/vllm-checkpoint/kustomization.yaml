@@ -1,6 +1,6 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 images:
-- digest: sha256:8fa9e4859595552ca0701c3784820442e2de07ffbbab76ceb399ea9467383d0b
+- digest: sha256:a1e7c63e467f9b701f810a07c810dd8988e6d95583cc91d3f061e0953cce2bcc
   name: ghcr.io/wseaton/snapshotd/vllm-checkpoint
   newName: ghcr.io/wseaton/snapshotd/vllm-checkpoint
