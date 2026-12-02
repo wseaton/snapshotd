@@ -14,7 +14,8 @@ use tracing::debug;
 
 use crate::vllm::{CONNECT_TIMEOUT, Lifecycle, PauseMode, failed};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(600);
 const BODY_LIMIT: usize = 64 << 10;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -101,28 +102,36 @@ impl Control {
     }
 
     pub async fn state(&mut self) -> Result<Lifecycle> {
-        self.call(Method::GET, "/checkpoint/status", status).await
+        self.call(Method::GET, "/checkpoint/status", STATUS_TIMEOUT, status)
+            .await
     }
 
     pub async fn prepare(&mut self, mode: PauseMode) -> Result<()> {
         let path = format!("/checkpoint/prepare?mode={}", mode.name());
-        self.call(Method::POST, &path, started).await
+        self.call(Method::POST, &path, LIFECYCLE_TIMEOUT, started)
+            .await
     }
 
     pub async fn restore(&mut self) -> Result<()> {
-        self.call(Method::POST, "/checkpoint/restore", started)
-            .await
+        self.call(
+            Method::POST,
+            "/checkpoint/restore",
+            LIFECYCLE_TIMEOUT,
+            started,
+        )
+        .await
     }
 
     async fn call<T>(
         &self,
         method: Method,
         path: &str,
+        limit: Duration,
         answer: impl FnOnce(StatusCode, &[u8]) -> Result<T>,
     ) -> Result<T> {
-        let exchanged = timeout(REQUEST_TIMEOUT, self.exchange(method.clone(), path))
+        let exchanged = timeout(limit, self.exchange(method.clone(), path))
             .await
-            .unwrap_or_else(|_| Err(anyhow!("no answer within {REQUEST_TIMEOUT:?}")));
+            .unwrap_or_else(|_| Err(anyhow!("no answer within {limit:?}")));
         exchanged
             .and_then(|(code, body)| answer(code, &body))
             .with_context(|| format!("{method} {path} at {}", self.address))

@@ -14,10 +14,10 @@ RUN set -eux; \
 FROM ${BASE_IMAGE}
 
 ARG VLLM_REPO=wseaton/vllm
-ARG VLLM_REF=eeb489ce9a282a439ac431df5bf1f2d8e8a5b555
-ARG VLLM_FILES="vllm/config/model.py vllm/device_allocator/__init__.py vllm/device_allocator/cumem.py vllm/device_allocator/sleep_mode_backend.py vllm/device_allocator/xpumem.py vllm/distributed/device_communicators/cuda_communicator.py vllm/distributed/device_communicators/pynccl.py vllm/distributed/elastic_ep/elastic_execute.py vllm/distributed/kv_transfer/kv_connector/v1/base.py vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py vllm/engine/arg_utils.py vllm/v1/engine/core.py vllm/v1/engine/llm_engine.py vllm/v1/kv_offload/base.py vllm/v1/kv_offload/cpu/gpu_worker.py vllm/v1/kv_offload/cpu/shared_offload_region.py vllm/v1/kv_offload/cpu/spec.py vllm/v1/kv_offload/tiering/spec.py vllm/v1/worker/gpu/model_runner.py vllm/v1/worker/gpu_worker.py"
+ARG VLLM_REF=cddb50c09bc3c03509244113594871a757c49f28
+ARG VLLM_FILES="vllm/config/model.py vllm/device_allocator/__init__.py vllm/device_allocator/cumem.py vllm/device_allocator/sleep_mode_backend.py vllm/device_allocator/xpumem.py vllm/distributed/device_communicators/cuda_communicator.py vllm/distributed/device_communicators/pynccl.py vllm/distributed/elastic_ep/elastic_execute.py vllm/distributed/kv_transfer/kv_connector/v1/base.py vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py vllm/engine/arg_utils.py vllm/models/deepseek_v41/common/engram.py vllm/v1/engine/core.py vllm/v1/engine/llm_engine.py vllm/v1/kv_offload/base.py vllm/v1/kv_offload/cpu/gpu_worker.py vllm/v1/kv_offload/cpu/shared_offload_region.py vllm/v1/kv_offload/cpu/spec.py vllm/v1/kv_offload/tiering/spec.py vllm/v1/worker/gpu/model_runner.py vllm/v1/worker/gpu_worker.py"
 ARG MX_REPO=wseaton/modelexpress
-ARG MX_REF=16ecf7a627d2a117f0c4f97c7a549923d6719529
+ARG MX_REF=86a22aa821fcb79c4510fc511bd5abb9e1b10b53
 
 RUN set -eux; \
     site="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).parent.parent)')"; \
@@ -28,7 +28,7 @@ RUN set -eux; \
     uv pip install --system --no-cache -c /tmp/base-constraints.txt \
         "modelexpress @ https://github.com/${MX_REPO}/archive/${MX_REF}.tar.gz#subdirectory=modelexpress_client/python"; \
     rm /tmp/base-constraints.txt; \
-    python3 -c "import modelexpress, nixl, vllm; from vllm.config import ModelConfig; assert 'checkpoint_release_weights' in ModelConfig.__dataclass_fields__; from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import NixlConnector; assert 'supports_checkpoint' in vars(NixlConnector); from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion; assert hasattr(SharedOffloadRegion, 'release_pages'); from modelexpress import envs; assert envs.MX_POD_INFO_DIR == ''; print(vllm.__version__)"
+    python3 -c "import modelexpress, nixl, vllm; from vllm.config import ModelConfig; assert 'checkpoint_release_weights' in ModelConfig.__dataclass_fields__; from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import NixlConnector; assert 'supports_checkpoint' in vars(NixlConnector); from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion; assert hasattr(SharedOffloadRegion, 'release_pages'); from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding; assert hasattr(ParallelEngramEmbedding, 'release_cpu_weights'); from modelexpress import envs; assert envs.MX_POD_INFO_DIR == ''; from modelexpress.engines.vllm.adapter import VllmAdapter; assert hasattr(VllmAdapter, 'discovers_host_parameters'); print(vllm.__version__)"
 
 ARG CUDA_COMPAT_VERSION=13.1
 ARG CUDA_KEYRING_URL=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb

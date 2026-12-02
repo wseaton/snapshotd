@@ -64,6 +64,8 @@ enum Command {
     /// Hold a checkpoint in huge-page memory.
     #[command(subcommand)]
     Image(ImageCommand),
+    /// Inspect the Host and GPU contents of a checkpoint (CLI summary, JSON, or browser UI).
+    Inspect(snapshotd_inspect::cli::InspectArgs),
     /// Copy a checkpoint directory to another node over RDMA.
     #[cfg(feature = "nixl")]
     #[command(subcommand)]
@@ -222,6 +224,9 @@ impl Command {
                 segment_gib,
                 reserve_gib,
             }) => image::hold(&images_dir, segment_gib << 30, reserve_gib << 30),
+            Self::Inspect(args) => {
+                tokio::runtime::Runtime::new()?.block_on(snapshotd_inspect::cli::run(args))
+            }
             #[cfg(feature = "nixl")]
             Self::Transfer(command) => command.run(),
         }

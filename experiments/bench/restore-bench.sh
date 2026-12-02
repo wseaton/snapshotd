@@ -202,12 +202,14 @@ for _ in $(seq 1200); do
 done
 [ -n "$prepared" ] || fail PREPARE_TIMEOUT
 lap prepare "$T"
-PIDS=$($SD cuda pids $VP); R[cuda_processes]=$(echo "$PIDS" | wc -w)
+PIDS=$(for p in $($SD cuda pids $VP); do [ -d "/proc/$p" ] && echo "$p"; done | tr '\n' ' ')
+R[cuda_processes]=$(echo "$PIDS" | wc -w)
 R[gpu_mib_after_prepare]=$(nvidia-smi -i "$CUDA_VISIBLE_DEVICES" --query-gpu=memory.used --format=csv,noheader,nounits | awk '{s+=$1} END {print s}')
 
 if [ "$MODE" = cuinterpose ]; then
   T=$(now)
-  $SD cuinterpose prepare --bundle-dir $BUNDLE --checkpoint-dir "$IMG" $PIDS | tee cuinterpose-prepare.log || fail CUINTERPOSE_PREPARE_FAILED
+  $SD cuinterpose prepare --bundle-dir $BUNDLE --checkpoint-dir "$IMG" $PIDS 2>&1 | tee cuinterpose-prepare.log
+  [ "${PIPESTATUS[0]}" = 0 ] || fail CUINTERPOSE_PREPARE_FAILED
   lap cuinterpose_prepare "$T"
 fi
 if [ "$MODE" = gpucr ]; then
@@ -226,7 +228,7 @@ if [ "$STREAM" = 1 ]; then
   grep -q ^ready "$W/hold.log" || fail HOLD_NOT_READY
 fi
 T=$(now)
-LD_LIBRARY_PATH=$B/lib $B/criu dump -t $VP -D "$IMG" -L /work/empty --tcp-established --ext-unix-sk --file-locks \
+LD_LIBRARY_PATH=$B/lib $B/criu dump -t $VP -D "$IMG" -L /work/empty --network-lock skip --tcp-established --ext-unix-sk --file-locks \
   --link-remap --ghost-limit "${GHOST_LIMIT:-1G}" --libdir $B/criu-plugins "${CRIU_STREAM[@]}" -v"${CRIU_VERBOSITY:-4}" -o dump.log || { grep Error "$IMG/dump.log" | tail -10; fail CRIU_DUMP_FAILED; }
 wait $VP 2>/dev/null
 for _ in $(seq 600); do ps -eo sid= | awk -v s="$VP" '$1 == s {f = 1} END {exit !f}' || break; sleep 0.1; done
@@ -252,7 +254,7 @@ fi
 
 rm -f "$W/restored.pid"
 T_RESTORE=$(now); T=$T_RESTORE
-RESTORE="LD_LIBRARY_PATH=$B/lib exec $B/criu restore -D $IMG -L /work/empty --ext-unix-sk --file-locks --link-remap \
+RESTORE="LD_LIBRARY_PATH=$B/lib exec $B/criu restore -D $IMG -L /work/empty --network-lock skip --ext-unix-sk --file-locks --link-remap \
   --restore-detached ${CRIU_STREAM[*]} --pidfile $W/restored.pid -v${CRIU_VERBOSITY:-4} -o restore.log"
 if [ "${NET:-new}" = pod ]; then
   # The source's sockets carry its pod address; Dynamo's CRIU plugin rewrites it to this pod's.

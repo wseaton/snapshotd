@@ -2154,6 +2154,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "snapshotd-inspect",
  "snapshotd-shim",
  "tokio",
  "tokio-openssl",
@@ -2166,6 +2167,21 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "walkdir",
+]
+
+[[package]]
+name = "snapshotd-inspect"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "prost",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
