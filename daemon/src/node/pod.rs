@@ -1,15 +1,17 @@
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use tokio::process::Command;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::cuda::{self, Driver, Gpu, GpuMap, GpuUuid};
 use crate::cuinterpose::{self, SharedMemory};
+use crate::encrypt::{self, StoreKey};
 use crate::metrics::Metrics;
 use crate::node::criu;
 use crate::node::environment::Environment;
@@ -257,6 +259,7 @@ impl Pod {
             gpus: self.gpus.clone(),
             address: self.address(),
             environment: Some(environment.clone()),
+            encryption_key_id: None,
         }
         .save(image)?;
         info!(
@@ -277,17 +280,58 @@ impl Pod {
         .await
     }
 
-    pub async fn restore(&self, image: &Path, metrics: &Metrics) -> Result<PodPid> {
+    pub async fn restore(
+        &self,
+        image: &Path,
+        store_key: Option<&Arc<StoreKey>>,
+        metrics: &Metrics,
+    ) -> Result<PodPid> {
+        struct PlainDirGuard(Option<PathBuf>);
+        impl Drop for PlainDirGuard {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take()
+                    && let Err(error) = fs::remove_dir_all(&dir)
+                {
+                    warn!(
+                        dir = %dir.display(),
+                        %error,
+                        "could not remove decrypted restore staging directory"
+                    );
+                }
+            }
+        }
+
         let started = Instant::now();
         let manifest = Manifest::load(image)?;
+        fs::create_dir_all(self.init.root(WORK)).context("create the work directory")?;
+        let mut _plain_guard = PlainDirGuard(None);
+        let (active_image, criu_img_dir) = if manifest.encryption_key_id.is_some() {
+            let key = Arc::clone(store_key.ok_or_else(|| {
+                anyhow!("checkpoint is encrypted but no store key is configured")
+            })?);
+            let plain_host = self.init.root(&format!("{WORK}/plain"));
+            let _ = fs::remove_dir_all(&plain_host);
+            _plain_guard.0 = Some(plain_host.clone());
+            let src = image.to_path_buf();
+            let dst = plain_host.clone();
+            step::run_observed(
+                Step::CriuRestore,
+                metrics,
+                blocking(move || encrypt::unseal_dir(&src, &dst, &key)),
+            )
+            .await?;
+            (plain_host, format!("{WORK}/plain/img"))
+        } else {
+            (image.to_path_buf(), format!("{IMAGE}/img"))
+        };
         step::run_observed(Step::CopySharedMemoryIn, metrics, async {
-            let shm = image.join("shm");
+            let shm = active_image.join("shm");
             if shm.is_dir() {
                 copy_tree(&shm, &self.init.root("/dev/shm")).await?;
             }
-            fs::copy(image.join("server.log"), self.init.root(SERVER_LOG))
+            fs::copy(active_image.join("server.log"), self.init.root(SERVER_LOG))
                 .context("put the server's log back")?;
-            fs::create_dir_all(self.init.root(WORK)).context("create the work directory")
+            Ok(())
         })
         .await?;
         let mut restore = criu::command(self.init, "restore");
@@ -318,14 +362,18 @@ impl Pod {
             "move the pod's PID counter",
         )
         .await?;
-        self.mount(image, IMAGE).await?;
+        if manifest.encryption_key_id.is_none() {
+            self.mount(image, IMAGE).await?;
+        }
         step::run_observed(
             Step::CriuRestore,
             metrics,
             criu::run(
-                restore
-                    .args(["-D", &format!("{IMAGE}/img"), "-W", WORK])
-                    .args(["--restore-detached", "-o", "restore.log"]),
+                restore.args(["-D", &criu_img_dir, "-W", WORK]).args([
+                    "--restore-detached",
+                    "-o",
+                    "restore.log",
+                ]),
                 "criu restore",
                 &self.restore_log(),
             ),
@@ -350,7 +398,7 @@ impl Pod {
                 blocking(move || cuda::restore_job(Driver::global()?, &processes, &map)),
             )
             .await?;
-            let (config, img) = (self.cuinterpose(), image.join("img"));
+            let (config, img) = (self.cuinterpose(), active_image.join("img"));
             step::run_observed(
                 Step::CuinterposeRestore,
                 metrics,

@@ -34,6 +34,8 @@ use crate::topology::Place;
 
 const PROTOCOL: &str = "snapshotd-transfer/1";
 const ROUTE: &str = "/v1/checkpoints/";
+const ENCRYPT_HEADER: &str = "x-snapshotd-encrypt";
+const ENCRYPT_NONE: &str = "none";
 const LAST_WORDS: Duration = Duration::from_secs(5);
 /// FIPS-approved TLS 1.3 cipher suite with 256-bit symmetric PQ security.
 const FIPS_TLS13_CIPHERSUITES: &str = "TLS_AES_256_GCM_SHA384";
@@ -45,6 +47,23 @@ const FIPS_PQ_GROUPS: &str = "SecP384r1MLKEM1024:SecP256r1MLKEM768:secp384r1";
 const PQ_GROUPS: &str = "SecP384r1MLKEM1024:SecP256r1MLKEM768:X25519MLKEM768:secp384r1";
 /// Classical FIPS-approved fallback when running against OpenSSL < 3.5.
 const FIPS_CLASSICAL_GROUPS: &str = "secp384r1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum TlsMinVersion {
+    #[value(name = "1.2")]
+    Tls12,
+    #[value(name = "1.3")]
+    Tls13,
+}
+
+impl TlsMinVersion {
+    fn ssl_version(self) -> SslVersion {
+        match self {
+            Self::Tls12 => SslVersion::TLS1_2,
+            Self::Tls13 => SslVersion::TLS1_3,
+        }
+    }
+}
 
 fn fips_enabled() -> bool {
     // SAFETY: `EVP_default_properties_is_fips_enabled(NULL)` queries the
@@ -60,7 +79,7 @@ pub enum Refusal {
 
 pub struct Tunnel {
     pub socket: UnixStream,
-    pub key: TransferKey,
+    pub key: Option<TransferKey>,
 }
 
 pub type Work = Box<dyn FnOnce(Tunnel) -> Result<()> + Send>;
@@ -95,13 +114,20 @@ pub trait Holder: Send + Sync + 'static {
     /// Decide whether to hand `revision` over, and what to do with the
     /// connection if so.
     fn admit(&self, revision: &RevisionKey) -> Result<Work, Refusal>;
+    /// Whether this holder requires per-chunk AES-256-GCM encryption on the
+    /// NIXL data plane.
+    fn encrypt_transfers(&self) -> bool {
+        true
+    }
 }
 
 pub struct Identity {
     pub token_file: PathBuf,
     pub ca_file: PathBuf,
     pub server_name: String,
+    pub min_tls_version: TlsMinVersion,
     pub tls_groups: Option<String>,
+    pub encrypt_transfer: bool,
     pub connect_timeout: Duration,
     pub answer_timeout: Duration,
 }
@@ -123,7 +149,7 @@ impl Identity {
         }
         let mut connector = SslConnector::builder(SslMethod::tls_client())?;
         connector.set_cert_store(trusted.build());
-        connector.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+        connector.set_min_proto_version(Some(self.min_tls_version.ssl_version()))?;
         connector.set_ciphersuites(FIPS_TLS13_CIPHERSUITES)?;
         if let Some(groups) = &self.tls_groups {
             connector
@@ -135,12 +161,21 @@ impl Identity {
             } else {
                 PQ_GROUPS
             };
-            if connector.set_groups_list(preferred).is_err() {
+            let groups = match self.min_tls_version {
+                TlsMinVersion::Tls13 => preferred.to_string(),
+                // TLS 1.2 checks `supported_groups` against the server's ECDSA cert curve too.
+                TlsMinVersion::Tls12 => format!("{preferred}:prime256v1"),
+            };
+            if connector.set_groups_list(&groups).is_err() {
+                let fallback = match self.min_tls_version {
+                    TlsMinVersion::Tls13 => FIPS_CLASSICAL_GROUPS,
+                    TlsMinVersion::Tls12 => "secp384r1:prime256v1",
+                };
                 warn!(
-                    groups = FIPS_CLASSICAL_GROUPS,
+                    groups = fallback,
                     "system OpenSSL lacks ML-KEM groups; falling back to classical FIPS groups"
                 );
-                connector.set_groups_list(FIPS_CLASSICAL_GROUPS)?;
+                connector.set_groups_list(fallback)?;
             }
         }
         connector.set_alpn_protos(b"\x08http/1.1")?;
@@ -161,7 +196,7 @@ impl Identity {
 
 async fn carry<T: Send + 'static>(
     remote: impl AsyncRead + AsyncWrite + Send + 'static,
-    key: TransferKey,
+    key: Option<TransferKey>,
     work: impl FnOnce(Tunnel) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let (ours, theirs) = tokio::net::UnixStream::pair().context("make a socket pair")?;
@@ -197,6 +232,12 @@ fn asks_to_upgrade(headers: &HeaderMap) -> bool {
     })
 }
 
+fn asks_no_encrypt(headers: &HeaderMap) -> bool {
+    headers
+        .get(ENCRYPT_HEADER)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(ENCRYPT_NONE.as_bytes()))
+}
+
 fn answer(mut request: Request<Incoming>, holder: &impl Holder) -> Response<Full<Bytes>> {
     let status = |status| {
         let mut response = Response::new(Full::default());
@@ -217,6 +258,7 @@ fn answer(mut request: Request<Incoming>, holder: &impl Holder) -> Response<Full
             Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR),
         };
     }
+    let encrypt = holder.encrypt_transfers() || !asks_no_encrypt(request.headers());
     let work = match holder.admit(&revision) {
         Ok(work) => work,
         Err(Refusal::NoImage) => return status(StatusCode::NOT_FOUND),
@@ -229,11 +271,16 @@ fn answer(mut request: Request<Incoming>, holder: &impl Holder) -> Response<Full
                     .await
                     .context("upgrade the connection")?;
                 let mut upgraded = TokioIo::new(upgraded);
-                let key = TransferKey::generate()?;
-                upgraded
-                    .write_all(key.as_bytes())
-                    .await
-                    .context("send the transfer key")?;
+                let key = if encrypt {
+                    let key = TransferKey::generate()?;
+                    upgraded
+                        .write_all(key.as_bytes())
+                        .await
+                        .context("send the transfer key")?;
+                    Some(key)
+                } else {
+                    None
+                };
                 carry(upgraded, key, work).await
             };
             if let Err(error) = outcome.await {
@@ -246,6 +293,9 @@ fn answer(mut request: Request<Incoming>, holder: &impl Holder) -> Response<Full
     let headers = response.headers_mut();
     headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
     headers.insert(UPGRADE, HeaderValue::from_static(PROTOCOL));
+    if !encrypt {
+        headers.insert(ENCRYPT_HEADER, HeaderValue::from_static(ENCRYPT_NONE));
+    }
     response
 }
 
@@ -349,10 +399,13 @@ pub async fn ask<T: Send + 'static>(
 ) -> Result<Result<T, Refusal>> {
     let exchange = async {
         let mut sender = open(peer, identity).await?;
-        let request = request(identity, revision)?
+        let mut req = request(identity, revision)?
             .header(CONNECTION, "upgrade")
-            .header(UPGRADE, PROTOCOL)
-            .body(Empty::<Bytes>::new())?;
+            .header(UPGRADE, PROTOCOL);
+        if !identity.encrypt_transfer {
+            req = req.header(ENCRYPT_HEADER, ENCRYPT_NONE);
+        }
+        let request = req.body(Empty::<Bytes>::new())?;
         let response = sender.send_request(request).await.context("ask")?;
         match response.status() {
             StatusCode::SWITCHING_PROTOCOLS => {}
@@ -360,16 +413,28 @@ pub async fn ask<T: Send + 'static>(
             StatusCode::SERVICE_UNAVAILABLE => return Ok(Err(Refusal::Busy)),
             status => return Err(refused(status)),
         }
+        let unencrypted = asks_no_encrypt(response.headers());
+        if unencrypted {
+            ensure!(
+                !identity.encrypt_transfer,
+                "peer refused transfer encryption while --peer-encrypt=true"
+            );
+        }
         let upgraded = hyper::upgrade::on(response)
             .await
             .context("upgrade the connection")?;
         let mut upgraded = TokioIo::new(upgraded);
-        let mut key = [0; TransferKey::BYTES];
-        upgraded
-            .read_exact(&mut key)
-            .await
-            .context("read the transfer key")?;
-        Ok(Ok((upgraded, TransferKey::from_bytes(key))))
+        let key = if unencrypted {
+            None
+        } else {
+            let mut key = [0; TransferKey::BYTES];
+            upgraded
+                .read_exact(&mut key)
+                .await
+                .context("read the transfer key")?;
+            Some(TransferKey::from_bytes(key))
+        };
+        Ok(Ok((upgraded, key)))
     };
     let admitted = timeout(identity.answer_timeout, exchange)
         .await
@@ -434,7 +499,8 @@ mod tests {
     use crate::store::RevisionKey;
     use crate::topology::Place;
     use crate::tunnel::{
-        Holder, Identity, Refusal, Status, Tunnel, Work, ask, ask_order, host, inquire, serve,
+        Holder, Identity, Refusal, Status, TlsMinVersion, Tunnel, Work, ask, ask_order, host,
+        inquire, serve,
     };
 
     const NAME: &str = "snapshotd-peers.snapshotd.svc";
@@ -585,7 +651,9 @@ mod tests {
             token_file,
             ca_file,
             server_name: NAME.to_string(),
+            min_tls_version: TlsMinVersion::Tls13,
             tls_groups: None,
+            encrypt_transfer: true,
             connect_timeout: Duration::from_secs(3),
             answer_timeout: Duration::from_secs(10),
         }
@@ -606,7 +674,7 @@ mod tests {
         static HOLDER_KEY: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
         let ca = authority("peers");
         let daemon = holder(|mut tunnel| {
-            *HOLDER_KEY.lock().unwrap() = Some(*tunnel.key.as_bytes());
+            *HOLDER_KEY.lock().unwrap() = Some(*tunnel.key.expect("transfer key").as_bytes());
             tunnel.socket.write_all(b"here it comes\n")?;
             if line(&mut tunnel.socket) != "got it\n" {
                 bail!("the asker did not answer");
@@ -624,7 +692,7 @@ mod tests {
                 assert_eq!(line(&mut tunnel.socket), "here it comes\n");
                 tunnel.socket.write_all(b"got it\n")?;
                 assert_eq!(line(&mut tunnel.socket), "done\n");
-                Ok(*tunnel.key.as_bytes())
+                Ok(*tunnel.key.expect("transfer key").as_bytes())
             },
         )
         .await
@@ -890,7 +958,8 @@ mod tests {
         let id = files("pq-tls", &ca);
         let held = revision("serving/qwen/held");
 
-        // A TLS 1.2-only server must be refused.
+        // A TLS 1.2-only server is refused by default (TLS 1.3), but accepted when
+        // min_tls_version is explicitly lowered to 1.2.
         let (key, cert) = certificate(NAME, 2, Some(&ca));
         let mut tls12 = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
         tls12.set_private_key(&key).unwrap();
@@ -901,14 +970,24 @@ mod tests {
         let tls12 = Arc::new(tls12.build());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tls12_addr = listener.local_addr().unwrap();
+        let upstream = daemon.address;
         tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                let ssl = openssl::ssl::Ssl::new(tls12.context()).unwrap();
-                let mut tls = SslStream::new(ssl, stream).unwrap();
-                let _ = Pin::new(&mut tls).accept().await;
+            while let Ok((stream, _)) = listener.accept().await {
+                let tls12 = Arc::clone(&tls12);
+                tokio::spawn(async move {
+                    let ssl = openssl::ssl::Ssl::new(tls12.context()).unwrap();
+                    let mut tls = SslStream::new(ssl, stream).unwrap();
+                    if Pin::new(&mut tls).accept().await.is_ok() {
+                        let mut up = TcpStream::connect(upstream).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
+                    }
+                });
             }
         });
         assert!(inquire(tls12_addr, &id, &held).await.is_err());
+        let mut id12 = files("pq-tls-12", &ca);
+        id12.min_tls_version = TlsMinVersion::Tls12;
+        assert!(inquire(tls12_addr, &id12, &held).await.unwrap().held);
 
         // A classical FIPS P-384 TLS 1.3 server must still work via fallback.
         let (key, cert) = certificate(NAME, 3, Some(&ca));

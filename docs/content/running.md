@@ -149,7 +149,13 @@ sequenceDiagram
   its token.
 - Chunks go over NIXL, not the proxy, encrypted with a per-transfer AES-256-GCM key using
   OpenSSL's FIPS 140-3 internal IV generation (`EVP_CTRL_AEAD_SET_IV_FIXED` +
-  `EVP_CTRL_GCM_IV_GEN`). File, offset and length are authenticated as AAD.
+  `EVP_CTRL_GCM_IV_GEN`). File, offset and length are authenticated as AAD. Set
+  `--peer-encrypt=false` (`SNAPSHOTD_PEER_ENCRYPT=false`) on both peers to disable chunk
+  encryption over trusted fabrics, or `--peer-tls-min-version=1.2` for legacy proxies.
+- Node-local checkpoints are encrypted at rest by default (`--store-encrypt=true`, AES-256-GCM with
+  FIPS 140-3 internal IV generation) using an ephemeral per-boot 256-bit key in memory, or a
+  persistent 32-byte/64-hex key from `--store-key-file` (`SNAPSHOTD_STORE_KEY_FILE`). Set
+  `--store-encrypt=false` (`SNAPSHOTD_STORE_ENCRYPT=false`) to store plaintext.
 - A node pulls or captures a revision once; pods of the same revision starting together wait on
   that pull or capture instead of duplicating work.
 - Each daemon prewarms `--transfer-lanes` (default 2) RDMA lanes at startup and auto-selects active

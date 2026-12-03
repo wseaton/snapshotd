@@ -38,6 +38,7 @@ use tracing::{Instrument, debug, error, info, info_span, warn};
 
 use crate::cri::{Runtime, Sandbox};
 use crate::cuda::Gpu;
+use crate::encrypt::{self, StoreKey};
 use crate::metrics::{self, How, InFlightState, Metrics, Step};
 use crate::node::environment::Environment;
 use crate::node::manifest::{ImageId, Manifest, NO_IMAGE_ID, Refusal};
@@ -189,6 +190,21 @@ pub struct Args {
     /// that reads the image, before it is removed from this node.
     #[arg(long, env = "SNAPSHOTD_CONDEMN_AFTER", default_value = "2")]
     condemn_after: CondemnAfter,
+    /// Encrypt checkpoint files at rest in the node's local store with
+    /// AES-256-GCM (FIPS 140-3 internal IV generation). Set `--store-encrypt=false`
+    /// to store checkpoints in plaintext.
+    #[arg(
+        long,
+        env = "SNAPSHOTD_STORE_ENCRYPT",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    store_encrypt: bool,
+    /// File holding a 32-byte raw or 64-hex-character AES-256 key for
+    /// node-local checkpoint encryption. When omitted and `--store-encrypt=true`,
+    /// an ephemeral per-boot key is generated in memory.
+    #[arg(long, env = "SNAPSHOTD_STORE_KEY_FILE")]
+    store_key_file: Option<PathBuf>,
     #[command(flatten)]
     pod: pod::Options,
     #[command(flatten)]
@@ -202,17 +218,20 @@ struct Node {
     args: Args,
     environment: Environment,
     classes: Classes,
+    store_key: Option<Arc<StoreKey>>,
     metrics: Arc<Metrics>,
     #[cfg(feature = "nixl")]
     peers: Option<Arc<Peers>>,
-    /// A lock for each revision, held while its checkpoint is pulled, so
-    /// pods of one revision that start together pull it once.
     /// Per-revision lock held while pulling from peers or capturing locally,
     /// so pods of the same revision starting together do not duplicate work.
     revisions: std::sync::Mutex<HashMap<RevisionKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Node {
+    fn store_key_id(&self) -> Option<&str> {
+        self.store_key.as_deref().map(StoreKey::key_id)
+    }
+
     fn revision_turn(&self, revision: &RevisionKey) -> Result<Arc<tokio::sync::Mutex<()>>> {
         let mut revisions = self
             .revisions
@@ -233,12 +252,25 @@ enum Image {
 }
 
 impl Image {
+    #[cfg(test)]
     fn of(store: &RevisionStore, gpus: &[Gpu], node: &Environment) -> Result<Self> {
+        Self::of_with_key(store, gpus, node, None)
+    }
+
+    fn of_with_key(
+        store: &RevisionStore,
+        gpus: &[Gpu],
+        node: &Environment,
+        expected_key_id: Option<&str>,
+    ) -> Result<Self> {
         if !store.image_ready() {
             return Ok(Self::Absent);
         }
         let image = store.image_dir();
         let manifest = Manifest::load(&image)?;
+        if let Some(reason) = manifest.key_refusal(expected_key_id) {
+            return Ok(Self::Stale(reason));
+        }
         Ok(match manifest.refusal(&image, gpus, node)? {
             Some(Refusal::Pod(reason)) => Self::Unusable(reason),
             Some(Refusal::Node(reason)) => Self::Stale(reason),
@@ -617,6 +649,7 @@ fn plan_for(
     class: &Class,
     revision: &RevisionKey,
     environment: &Environment,
+    expected_key_id: Option<&str>,
 ) -> Result<Plan> {
     let recaptured = match Recaptured::of(store, environment) {
         Ok(recaptured) => recaptured,
@@ -630,7 +663,7 @@ fn plan_for(
     };
     Ok(Plan::choose(
         store.failed_before(),
-        Image::of(store, pod.gpus(), environment)?,
+        Image::of_with_key(store, pod.gpus(), environment, expected_key_id)?,
         class.room(revision),
         recaptured,
     ))
@@ -646,7 +679,9 @@ async fn restore_from_store(
     let _in_flight = node.metrics.in_flight(InFlightState::Restore);
     info!(%image, "restoring the revision's checkpoint");
     let asked = Instant::now();
-    let restored = pod.restore(&store.image_dir(), &node.metrics).await;
+    let restored = pod
+        .restore(&store.image_dir(), node.store_key.as_ref(), &node.metrics)
+        .await;
     adopt_or_give_up(node, restored, pod, store, Some(image), shim).await?;
     node.metrics.stepped(Step::Restore, asked.elapsed());
     Ok(Served::Restored)
@@ -687,7 +722,8 @@ async fn bring_up(
     }
     let store = RevisionStore::open(&class.dir, &revision, &sandbox.uid)?;
     if !store.failed_before()
-        && let Image::Usable(image) = Image::of(&store, pod.gpus(), &node.environment)?
+        && let Image::Usable(image) =
+            Image::of_with_key(&store, pod.gpus(), &node.environment, node.store_key_id())?
     {
         return restore_from_store(node, pod, &store, image, shim).await;
     }
@@ -705,7 +741,14 @@ async fn bring_up(
             node.metrics.stepped(Step::Pull, asked.elapsed());
         }
     }
-    match plan_for(&store, pod, class, &revision, &node.environment)? {
+    match plan_for(
+        &store,
+        pod,
+        class,
+        &revision,
+        &node.environment,
+        node.store_key_id(),
+    )? {
         Plan::Restore(image) => {
             drop(guard);
             restore_from_store(node, pod, &store, image, shim).await
@@ -784,12 +827,24 @@ async fn capture(
         .await?;
         node.metrics.stepped(Step::Checkpoint, asked.elapsed());
         let asked = Instant::now();
-        let restored = pod.restore(staging, &node.metrics).await?;
+        let restored = pod.restore(staging, None, &node.metrics).await?;
         node.metrics.stepped(Step::Restore, asked.elapsed());
         Ok(restored)
     }
     .await;
     adopt_or_give_up(node, cycled, pod, store, None, shim).await?;
+    if let Some(key) = &node.store_key {
+        let dir = staging.to_path_buf();
+        let key = Arc::clone(key);
+        process::blocking(move || -> Result<()> {
+            encrypt::seal_dir(&dir, &key)?;
+            let mut manifest = Manifest::load(&dir)?;
+            manifest.encryption_key_id = Some(key.key_id().to_string());
+            manifest.save(&dir)
+        })
+        .await
+        .context("encrypt checkpoint at rest")?;
+    }
     store.publish()?;
     guard.disarm();
     info!(image = %store.image_dir().display(), "checkpoint published on this node");
@@ -920,6 +975,31 @@ async fn serve(args: Args) -> Result<()> {
     let environment = Environment::of_node(&args.pod.tools_dir)
         .context("read the environment checkpoints depend on")?;
     info!(%environment, "checkpoints are taken and checked in this environment");
+    let store_key = if args.store_encrypt {
+        let key = match &args.store_key_file {
+            Some(path) => {
+                let key = StoreKey::from_file(path)?;
+                info!(
+                    key_id = key.key_id(),
+                    path = %path.display(),
+                    "node-local checkpoint encryption enabled (key file)"
+                );
+                key
+            }
+            None => {
+                let key = StoreKey::ephemeral()?;
+                info!(
+                    key_id = key.key_id(),
+                    "node-local checkpoint encryption enabled (ephemeral per-boot key)"
+                );
+                key
+            }
+        };
+        Some(Arc::new(key))
+    } else {
+        info!("node-local checkpoint encryption disabled (--store-encrypt=false)");
+        None
+    };
     let metrics = Arc::new(Metrics::default());
     metrics::start(args.metrics_listen, Arc::clone(&metrics)).await?;
     let node = Arc::new(Node {
@@ -928,11 +1008,13 @@ async fn serve(args: Args) -> Result<()> {
             &args.peers,
             classes.clone(),
             environment.clone(),
+            store_key.clone(),
             Arc::clone(&metrics),
         )
         .await?,
         environment,
         classes,
+        store_key,
         metrics,
         revisions: std::sync::Mutex::default(),
         args,
@@ -1472,6 +1554,7 @@ mod tests {
             gpus: gpus(minors),
             address: "10.0.2.165".parse().unwrap(),
             environment,
+            encryption_key_id: None,
         }
         .save(&store.image_dir())
         .unwrap();
@@ -1640,6 +1723,7 @@ mod tests {
             )
             .unwrap(),
             environment,
+            store_key: None,
             metrics: Arc::new(Metrics::default()),
             #[cfg(feature = "nixl")]
             peers: None,

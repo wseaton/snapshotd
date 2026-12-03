@@ -5,7 +5,6 @@
 mod cri;
 mod cuda;
 mod cuinterpose;
-#[cfg(any(test, feature = "nixl"))]
 mod encrypt;
 #[cfg(any(test, feature = "nixl"))]
 mod ib;
