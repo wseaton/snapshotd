@@ -40,8 +40,17 @@ const FIPS_TLS13_CIPHERSUITES: &str = "TLS_AES_256_GCM_SHA384";
 /// FIPS-approved TLS 1.3 key-exchange groups, preferring NIST hybrid PQ
 /// (ML-KEM + P-384/P-256) and falling back to classical P-384 (no 256-bit ECC KEX).
 const FIPS_PQ_GROUPS: &str = "SecP384r1MLKEM1024:SecP256r1MLKEM768:secp384r1";
+/// Default non-FIPS TLS 1.3 key-exchange groups: prefers NIST hybrid PQ, then
+/// X25519MLKEM768 (for Go 1.24/1.25 peers), before falling back to P-384.
+const PQ_GROUPS: &str = "SecP384r1MLKEM1024:SecP256r1MLKEM768:X25519MLKEM768:secp384r1";
 /// Classical FIPS-approved fallback when running against OpenSSL < 3.5.
 const FIPS_CLASSICAL_GROUPS: &str = "secp384r1";
+
+fn fips_enabled() -> bool {
+    // SAFETY: `EVP_default_properties_is_fips_enabled(NULL)` queries the
+    // default library context and requires no invariants.
+    unsafe { openssl_sys::EVP_default_properties_is_fips_enabled(std::ptr::null_mut()) == 1 }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -92,6 +101,7 @@ pub struct Identity {
     pub token_file: PathBuf,
     pub ca_file: PathBuf,
     pub server_name: String,
+    pub tls_groups: Option<String>,
     pub connect_timeout: Duration,
     pub answer_timeout: Duration,
 }
@@ -115,12 +125,23 @@ impl Identity {
         connector.set_cert_store(trusted.build());
         connector.set_min_proto_version(Some(SslVersion::TLS1_3))?;
         connector.set_ciphersuites(FIPS_TLS13_CIPHERSUITES)?;
-        if connector.set_groups_list(FIPS_PQ_GROUPS).is_err() {
-            warn!(
-                groups = FIPS_CLASSICAL_GROUPS,
-                "system OpenSSL lacks ML-KEM groups; falling back to classical FIPS groups"
-            );
-            connector.set_groups_list(FIPS_CLASSICAL_GROUPS)?;
+        if let Some(groups) = &self.tls_groups {
+            connector
+                .set_groups_list(groups)
+                .with_context(|| format!("invalid peer TLS groups {groups:?}"))?;
+        } else {
+            let preferred = if fips_enabled() {
+                FIPS_PQ_GROUPS
+            } else {
+                PQ_GROUPS
+            };
+            if connector.set_groups_list(preferred).is_err() {
+                warn!(
+                    groups = FIPS_CLASSICAL_GROUPS,
+                    "system OpenSSL lacks ML-KEM groups; falling back to classical FIPS groups"
+                );
+                connector.set_groups_list(FIPS_CLASSICAL_GROUPS)?;
+            }
         }
         connector.set_alpn_protos(b"\x08http/1.1")?;
         Ok(connector.build())
@@ -564,6 +585,7 @@ mod tests {
             token_file,
             ca_file,
             server_name: NAME.to_string(),
+            tls_groups: None,
             connect_timeout: Duration::from_secs(3),
             answer_timeout: Duration::from_secs(10),
         }
@@ -902,13 +924,16 @@ mod tests {
         let classical_addr = listener.local_addr().unwrap();
         let upstream = daemon.address;
         tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                let ssl = openssl::ssl::Ssl::new(classical.context()).unwrap();
-                let mut tls = SslStream::new(ssl, stream).unwrap();
-                if Pin::new(&mut tls).accept().await.is_ok() {
-                    let mut up = TcpStream::connect(upstream).await.unwrap();
-                    let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
-                }
+            while let Ok((stream, _)) = listener.accept().await {
+                let classical = Arc::clone(&classical);
+                tokio::spawn(async move {
+                    let ssl = openssl::ssl::Ssl::new(classical.context()).unwrap();
+                    let mut tls = SslStream::new(ssl, stream).unwrap();
+                    if Pin::new(&mut tls).accept().await.is_ok() {
+                        let mut up = TcpStream::connect(upstream).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
+                    }
+                });
             }
         });
         assert!(inquire(classical_addr, &id, &held).await.unwrap().held);
@@ -936,5 +961,12 @@ mod tests {
             });
             assert!(inquire(pq_addr, &id, &held).await.unwrap().held);
         }
+
+        // An explicit tls_groups override is honored, and invalid group names fail loudly.
+        let mut custom = files("pq-tls-custom", &ca);
+        custom.tls_groups = Some("secp384r1".to_string());
+        assert!(inquire(classical_addr, &custom, &held).await.unwrap().held);
+        custom.tls_groups = Some("NotARealGroup".to_string());
+        assert!(inquire(classical_addr, &custom, &held).await.is_err());
     }
 }
