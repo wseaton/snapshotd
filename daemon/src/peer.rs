@@ -53,6 +53,11 @@ pub struct Args {
     /// The authority that signs the certificate of the peers' proxies.
     #[arg(long, env = "SNAPSHOTD_PEER_CA_FILE")]
     peer_ca_file: Option<PathBuf>,
+    /// OpenSSL TLS 1.3 key-exchange groups for peer connections (colon-separated).
+    /// Defaults to FIPS-approved ML-KEM hybrids when OpenSSL FIPS mode is enabled,
+    /// or adds X25519MLKEM768 otherwise.
+    #[arg(long, env = "SNAPSHOTD_PEER_TLS_GROUPS")]
+    peer_tls_groups: Option<String>,
     /// Seconds a peer may take to accept a connection.
     #[arg(long, env = "SNAPSHOTD_PEER_CONNECT_TIMEOUT_S", default_value_t = 3)]
     peer_connect_timeout_s: u64,
@@ -170,6 +175,7 @@ impl Peers {
                 token_file: args.peer_token_file.clone(),
                 ca_file: ca_file.clone(),
                 server_name: tunnel::host(name)?.to_string(),
+                tls_groups: args.peer_tls_groups.clone(),
                 connect_timeout: Duration::from_secs(args.peer_connect_timeout_s),
                 answer_timeout: Duration::from_secs(args.peer_answer_timeout_s),
             },
