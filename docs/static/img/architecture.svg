@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540" role="img" aria-label="snapshotd architecture: node daemon orchestrating vLLM checkpoint capture, post-quantum TLS 1.3 and FIPS AES-256-GCM RDMA peer transfer, and GPU-remapped CRIU restore">
+  <defs>
+    <style>
+      .bg { fill: #fbfaf6; }
+      .node { fill: #efede6; stroke: #c9c5b8; stroke-width: 1.5; }
+      .pod-w { fill: #fbfaf6; stroke: #eb6834; stroke-width: 1.5; }
+      .pod-d { fill: #fbfaf6; stroke: #335a91; stroke-width: 1.5; }
+      .box-shim { fill: #f4f1ea; stroke: #b0ac9f; stroke-width: 1.2; }
+      .box-vllm { fill: #fdf1eb; stroke: #eb6834; stroke-width: 1.2; }
+      .box-daemon { fill: #edf2f8; stroke: #335a91; stroke-width: 1.2; }
+      .box-proxy { fill: #f2eefb; stroke: #7a5cd6; stroke-width: 1.2; }
+      .box-store { fill: #eaf7f1; stroke: #1baf7a; stroke-width: 1.2; }
+      .pill { fill: #e5e2d8; }
+      .title { font: 700 14px "Public Sans", system-ui, -apple-system, sans-serif; fill: #2c2b27; }
+      .h2 { font: 700 12.5px "Public Sans", system-ui, -apple-system, sans-serif; fill: #2c2b27; }
+      .h3 { font: 600 11.5px "Public Sans", system-ui, -apple-system, sans-serif; fill: #2c2b27; }
+      .body { font: 400 11px "Public Sans", system-ui, -apple-system, sans-serif; fill: #57554c; }
+      .mono { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #2c2b27; }
+      .muted { font: 500 10px "Public Sans", system-ui, -apple-system, sans-serif; fill: #78766c; }
+      .tag-o { font: 600 10px "Public Sans", system-ui, -apple-system, sans-serif; fill: #b84a1e; }
+      .tag-b { font: 600 10px "Public Sans", system-ui, -apple-system, sans-serif; fill: #264878; }
+      .tag-v { font: 600 10px "Public Sans", system-ui, -apple-system, sans-serif; fill: #5b3fb3; }
+      .tag-g { font: 600 10px "Public Sans", system-ui, -apple-system, sans-serif; fill: #137d56; }
+      .arrow-b { stroke: #335a91; stroke-width: 1.6; fill: none; }
+      .arrow-v { stroke: #7a5cd6; stroke-width: 1.8; fill: none; }
+      .arrow-g { stroke: #1baf7a; stroke-width: 2.2; fill: none; }
+      .arrow-m { stroke: #78766c; stroke-width: 1.3; fill: none; stroke-dasharray: 4 3; }
+    </style>
+    <marker id="ah-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#335a91"/>
+    </marker>
+    <marker id="ah-v" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#7a5cd6"/>
+    </marker>
+    <marker id="ah-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1baf7a"/>
+    </marker>
+    <marker id="ah-m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#78766c"/>
+    </marker>
+  </defs>
+
+  <!-- Outer canvas -->
+  <rect x="0.75" y="0.75" width="958.5" height="538.5" rx="10" class="bg" stroke="#d8d4c8" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="24" y="30" class="title">How snapshotd orchestrates capture, peer transfer, and restore</text>
+  <text x="936" y="30" text-anchor="end" class="muted">No controller · No webhook · No CRDs</text>
+
+  <!-- ==================== NODE A ==================== -->
+  <rect x="20" y="46" width="380" height="474" rx="8" class="node"/>
+  <text x="36" y="68" class="h2">Node A — First replica (capture)</text>
+  <text x="384" y="68" text-anchor="end" class="muted">GPU node</text>
+
+  <!-- Node A: Workload Pod -->
+  <rect x="34" y="80" width="352" height="142" rx="6" class="pod-w"/>
+  <text x="48" y="99" class="h3">Workload pod</text>
+  <text x="372" y="99" text-anchor="end" class="tag-o">unprivileged · stock vLLM</text>
+
+  <rect x="46" y="110" width="154" height="72" rx="5" class="box-shim"/>
+  <text x="56" y="128" class="h3">snapshotd-shim</text>
+  <text x="56" y="144" class="body">PID 1 (static musl)</text>
+  <text x="56" y="159" class="body">readiness probe :8001</text>
+  <text x="56" y="174" class="mono">shim.sock</text>
+
+  <rect x="212" y="110" width="162" height="72" rx="5" class="box-vllm"/>
+  <text x="222" y="128" class="h3">vLLM server</text>
+  <text x="222" y="144" class="body">HTTP :8000 / gRPC :50051</text>
+  <text x="222" y="159" class="mono">/checkpoint/prepare</text>
+  <text x="222" y="174" class="mono">/checkpoint/restore</text>
+
+  <rect x="46" y="191" width="328" height="22" rx="4" class="pill"/>
+  <text x="210" y="206" text-anchor="middle" class="muted">label: snapshot.llm-d.ai/workload · /run/snapshotd emptyDir</text>
+
+  <!-- Node A: Daemon <-> Workload orchestration -->
+  <line x1="123" y1="222" x2="123" y2="282" class="arrow-b" marker-start="url(#ah-b)" marker-end="url(#ah-b)"/>
+  <line x1="293" y1="282" x2="293" y2="222" class="arrow-b" marker-end="url(#ah-b)"/>
+  <rect x="40" y="232" width="340" height="40" rx="4" fill="#fbfaf6" stroke="#d8d4c8"/>
+  <text x="210" y="248" text-anchor="middle" class="body"><tspan class="h3">1.</tspan> Cold boot → prepare (free KV + weights) → CUDA checkpoint</text>
+  <text x="210" y="264" text-anchor="middle" class="body"><tspan class="h3">2.</tspan> CRIU dump → restore locally → publish → flip :8001 ready</text>
+
+  <!-- Node A: DaemonSet Pod -->
+  <rect x="34" y="284" width="352" height="148" rx="6" class="pod-d"/>
+  <text x="48" y="303" class="h3">snapshotd DaemonSet pod</text>
+  <text x="372" y="303" text-anchor="end" class="tag-b">privileged · hostPID · UBI 10</text>
+
+  <rect x="46" y="314" width="208" height="106" rx="5" class="box-daemon"/>
+  <text x="56" y="332" class="h3">snapshotd node</text>
+  <text x="56" y="348" class="body">• Watches CRI + PodResources</text>
+  <text x="56" y="363" class="body">• Parallel CUDA checkpoint (libcuda)</text>
+  <text x="56" y="378" class="body">• CRIU dump/restore + cuInterpose</text>
+  <text x="56" y="393" class="body">• Prewarmed NIXL/UCX RDMA lanes</text>
+  <text x="56" y="408" class="body">• :9090 /metrics, /healthz, /readyz</text>
+
+  <rect x="264" y="314" width="110" height="106" rx="5" class="box-proxy"/>
+  <text x="274" y="332" class="h3">kube-rbac</text>
+  <text x="274" y="346" class="h3">-proxy</text>
+  <text x="274" y="364" class="mono">:8443 TLS 1.3</text>
+  <text x="274" y="379" class="body">ECDSA P-384</text>
+  <text x="274" y="394" class="body">TokenReview</text>
+  <text x="274" y="409" class="body">SAR (RBAC)</text>
+
+  <!-- Node A: Local Store -->
+  <line x1="150" y1="432" x2="150" y2="452" class="arrow-m" marker-start="url(#ah-m)" marker-end="url(#ah-m)"/>
+  <rect x="34" y="454" width="352" height="52" rx="6" class="box-store"/>
+  <text x="48" y="473" class="h3">Local checkpoint store</text>
+  <text x="372" y="473" text-anchor="end" class="tag-g">node disk or tmpfs</text>
+  <text x="48" y="492" class="mono">/store/&lt;ns&gt;/&lt;workload&gt;/&lt;revision&gt;/image</text>
+
+  <!-- ==================== PEER BRIDGE ==================== -->
+  <!-- Control / TLS 1.3 PQ -->
+  <path d="M 374 344 L 586 344" class="arrow-v" marker-start="url(#ah-v)" marker-end="url(#ah-v)"/>
+  <rect x="412" y="302" width="136" height="62" rx="5" fill="#f2eefb" stroke="#7a5cd6" stroke-width="1.2"/>
+  <text x="480" y="319" text-anchor="middle" class="tag-v">Control + Key Exchange</text>
+  <text x="480" y="334" text-anchor="middle" class="mono">TLS 1.3 · ML-KEM</text>
+  <text x="480" y="348" text-anchor="middle" class="body">SecP384r1MLKEM1024</text>
+  <text x="480" y="360" text-anchor="middle" class="muted">per-transfer 256-bit key</text>
+
+  <!-- Data Plane / NIXL RDMA -->
+  <path d="M 386 402 L 574 402" class="arrow-g" marker-end="url(#ah-g)"/>
+  <rect x="412" y="376" width="136" height="62" rx="5" fill="#eaf7f1" stroke="#1baf7a" stroke-width="1.2"/>
+  <text x="480" y="393" text-anchor="middle" class="tag-g">Encrypted Data Plane</text>
+  <text x="480" y="408" text-anchor="middle" class="mono">NIXL / UCX RDMA</text>
+  <text x="480" y="422" text-anchor="middle" class="body">FIPS AES-256-GCM</text>
+  <text x="480" y="434" text-anchor="middle" class="muted">IB or TCP · nearest peer</text>
+
+  <!-- ==================== NODE B ==================== -->
+  <rect x="560" y="46" width="380" height="474" rx="8" class="node"/>
+  <text x="576" y="68" class="h2">Node B — Later replicas (restore)</text>
+  <text x="924" y="68" text-anchor="end" class="muted">GPU node</text>
+
+  <!-- Node B: Workload Pod -->
+  <rect x="574" y="80" width="352" height="142" rx="6" class="pod-w"/>
+  <text x="588" y="99" class="h3">Workload pod (scale-out replica)</text>
+  <text x="912" y="99" text-anchor="end" class="tag-o">same Deployment</text>
+
+  <rect x="586" y="110" width="154" height="72" rx="5" class="box-shim"/>
+  <text x="596" y="128" class="h3">snapshotd-shim</text>
+  <text x="596" y="144" class="body">Pauses before vLLM</text>
+  <text x="596" y="159" class="body">Waits for restore</text>
+  <text x="596" y="174" class="body">Opens :8001 ready</text>
+
+  <rect x="752" y="110" width="162" height="72" rx="5" class="box-vllm"/>
+  <text x="762" y="128" class="h3">Restored vLLM</text>
+  <text x="762" y="144" class="body">Remapped to Node B GPUs</text>
+  <text x="762" y="159" class="body">Reloads weights + KV</text>
+  <text x="762" y="174" class="body">Answers traffic</text>
+
+  <rect x="586" y="191" width="328" height="22" rx="4" class="pill"/>
+  <text x="750" y="206" text-anchor="middle" class="muted">Qwen3-8B TP=1: ~5s local / ~10s IB peer vs ~49s cold boot</text>
+
+  <!-- Node B: Daemon <-> Workload orchestration -->
+  <line x1="663" y1="222" x2="663" y2="282" class="arrow-b" marker-start="url(#ah-b)" marker-end="url(#ah-b)"/>
+  <line x1="833" y1="282" x2="833" y2="222" class="arrow-b" marker-end="url(#ah-b)"/>
+  <rect x="580" y="232" width="340" height="40" rx="4" fill="#fbfaf6" stroke="#d8d4c8"/>
+  <text x="750" y="248" text-anchor="middle" class="body"><tspan class="h3">3.</tspan> Check local store; if missing, pull from nearest peer once</text>
+  <text x="750" y="264" text-anchor="middle" class="body"><tspan class="h3">4.</tspan> CRIU restore → CUDA remap → /checkpoint/restore → Ready</text>
+
+  <!-- Node B: DaemonSet Pod -->
+  <rect x="574" y="284" width="352" height="148" rx="6" class="pod-d"/>
+  <text x="588" y="303" class="h3">snapshotd DaemonSet pod</text>
+  <text x="912" y="303" text-anchor="end" class="tag-b">privileged · hostPID · UBI 10</text>
+
+  <rect x="586" y="314" width="110" height="106" rx="5" class="box-proxy"/>
+  <text x="596" y="332" class="h3">kube-rbac</text>
+  <text x="596" y="346" class="h3">-proxy</text>
+  <text x="596" y="364" class="mono">:8443 TLS 1.3</text>
+  <text x="596" y="379" class="body">Answers peer</text>
+  <text x="596" y="394" class="body">queries once</text>
+  <text x="596" y="409" class="body">cached here</text>
+
+  <rect x="706" y="314" width="208" height="106" rx="5" class="box-daemon"/>
+  <text x="716" y="332" class="h3">snapshotd node</text>
+  <text x="716" y="348" class="body">• Single-flight pull per revision</text>
+  <text x="716" y="363" class="body">• Verifies driver, GPU &amp; CPU flags</text>
+  <text x="716" y="378" class="body">• Decrypts &amp; authenticates chunks</text>
+  <text x="716" y="393" class="body">• Remaps GPUs &amp; pod IP sockets</text>
+  <text x="716" y="408" class="body">• Condemns bad images after 2 fails</text>
+
+  <!-- Node B: Local Store -->
+  <line x1="810" y1="432" x2="810" y2="452" class="arrow-m" marker-start="url(#ah-m)" marker-end="url(#ah-m)"/>
+  <rect x="574" y="454" width="352" height="52" rx="6" class="box-store"/>
+  <text x="588" y="473" class="h3">Local checkpoint store</text>
+  <text x="912" y="473" text-anchor="end" class="tag-g">cached for Node B</text>
+  <text x="588" y="492" class="mono">Future replicas on Node B restore locally (no pull)</text>
+</svg>
