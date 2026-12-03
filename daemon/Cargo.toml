@@ -21,6 +21,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 cudarc = { version = "=0.19.9", default-features = false, features = ["std", "driver", "cuda-13000", "dynamic-loading"] }
 cuinterpose-protocol = { git = "https://github.com/ai-dynamo/snapshot", rev = "bc9d2161d2a7f203551e5b7e237defd90b1e9aa1" }
+foreign-types = "0.3"
 hex = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
@@ -32,6 +33,7 @@ libloading = "0.9"
 nixl-sys = { git = "https://github.com/wseaton/nixl", rev = "b61a2ab9bc29149582d147a28849ae20dc9d1caa", optional = true }
 nvml-wrapper = "0.13"
 openssl = "0.10"
+openssl-sys = "0.9"
 prometheus-client = "0.26"
 procfs = { version = "0.18", default-features = false }
 prost = "0.14"

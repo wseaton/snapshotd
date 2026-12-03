@@ -62,7 +62,7 @@ FAR=$(node 1) NEAR=$(node 2) HOME_NODE=$(node 3)
 certs=$(mktemp -d)
 docker run --rm "$IMAGE" sh -c '
   cd /tmp
-  key="-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes"
+  key="-newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes"
   openssl req -x509 $key -days 1 -subj /CN=snapshotd-peers-ca -keyout ca.key -out ca.crt 2>/dev/null
   openssl req $key -subj /CN=snapshotd-peers -keyout tls.key -out tls.csr 2>/dev/null
   printf "subjectAltName=DNS:snapshotd-peers\n" > san
