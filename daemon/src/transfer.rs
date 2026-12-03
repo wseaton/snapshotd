@@ -34,7 +34,7 @@ use nixl_sys::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::encrypt::{Place, Tag, TransferKey, WorkerCipher};
+use crate::encrypt::{Place, Tag, TransferKey, WorkerDecryptor, WorkerEncryptor};
 use crate::image::{self, Arena, Extent, HugeRegion, Store, huge_page_fraction};
 use crate::store::ensure_room;
 use crate::trace::{self, FILE_TRACKS, Trace};
@@ -392,7 +392,6 @@ pub fn send_over(
     let jobs = Mutex::new(jobs.into_iter());
     let read_ns = AtomicU64::new(0);
     let rdma_ns = AtomicU64::new(0);
-    let encrypted = AtomicU64::new(0);
     let (post_tx, post_rx) = mpsc::channel::<(usize, usize)>();
     let mut written_tx = Vec::new();
     let mut ack_tx = Vec::new();
@@ -429,9 +428,12 @@ pub fn send_over(
             .map(|(slot, (written, acked))| {
                 let (jobs, handles, stream, post_tx) = (&jobs, &handles, &stream, post_tx.clone());
                 let trace = &trace;
-                let (read_ns, rdma_ns, encrypted) = (&read_ns, &rdma_ns, &encrypted);
+                let (read_ns, rdma_ns) = (&read_ns, &rdma_ns);
                 scope.spawn(move || -> Result<()> {
-                    let mut cipher = key.map(|_| WorkerCipher::new()).transpose()?;
+                    let worker_id = u32::try_from(slot).context("too many transfer slots")?;
+                    let mut cipher = key
+                        .map(|key| WorkerEncryptor::new(key, worker_id))
+                        .transpose()?;
                     let mut pending_ack: Option<(u64, serde_json::Value)> = None;
                     loop {
                         let next = jobs
@@ -462,13 +464,10 @@ pub fn send_over(
                         handles[job.file]
                             .read_exact_at(buffer, job.offset)
                             .with_context(|| format!("read file {} at {}", job.file, job.offset))?;
-                        let tag = match (key, cipher.as_mut()) {
-                            (Some(key), Some(cipher)) => {
-                                let counter = encrypted.fetch_add(1, Ordering::Relaxed);
-                                Some(cipher.encrypt(key, counter, job.place(), buffer)?)
-                            }
-                            _ => None,
-                        };
+                        let tag = cipher
+                            .as_mut()
+                            .map(|cipher| cipher.encrypt(job.place(), buffer))
+                            .transpose()?;
                         add(read_ns, read);
                         let args =
                             json!({ "file": job.file, "offset": job.offset, "bytes": job.len });
@@ -931,7 +930,7 @@ pub fn receive_over(
             let (trace, written, arena) = (&trace, &written, arena.as_ref());
             writers.push(scope.spawn(move || -> Result<()> {
                 let run = || -> Result<()> {
-                    let mut cipher = key.map(|_| WorkerCipher::new()).transpose()?;
+                    let mut cipher = key.map(|_| WorkerDecryptor::new()).transpose()?;
                     for (job, tag) in rx {
                         let write = Instant::now();
                         let write_at = trace::now();

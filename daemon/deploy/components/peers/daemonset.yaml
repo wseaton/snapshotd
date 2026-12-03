@@ -41,6 +41,7 @@ spec:
             - --auth-token-audiences=snapshotd-peers
             - --tls-cert-file=/etc/tls/tls.crt
             - --tls-private-key-file=/etc/tls/tls.key
+            - --tls-min-version=VersionTLS13
           ports:
             - name: peers
               containerPort: 8443

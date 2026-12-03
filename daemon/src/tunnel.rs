@@ -35,6 +35,13 @@ use crate::topology::Place;
 const PROTOCOL: &str = "snapshotd-transfer/1";
 const ROUTE: &str = "/v1/checkpoints/";
 const LAST_WORDS: Duration = Duration::from_secs(5);
+/// FIPS-approved TLS 1.3 cipher suite with 256-bit symmetric PQ security.
+const FIPS_TLS13_CIPHERSUITES: &str = "TLS_AES_256_GCM_SHA384";
+/// FIPS-approved TLS 1.3 key-exchange groups, preferring NIST hybrid PQ
+/// (ML-KEM + P-384/P-256) and falling back to classical P-384 (no 256-bit ECC KEX).
+const FIPS_PQ_GROUPS: &str = "SecP384r1MLKEM1024:SecP256r1MLKEM768:secp384r1";
+/// Classical FIPS-approved fallback when running against OpenSSL < 3.5.
+const FIPS_CLASSICAL_GROUPS: &str = "secp384r1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -106,7 +113,15 @@ impl Identity {
         }
         let mut connector = SslConnector::builder(SslMethod::tls_client())?;
         connector.set_cert_store(trusted.build());
-        connector.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+        connector.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+        connector.set_ciphersuites(FIPS_TLS13_CIPHERSUITES)?;
+        if connector.set_groups_list(FIPS_PQ_GROUPS).is_err() {
+            warn!(
+                groups = FIPS_CLASSICAL_GROUPS,
+                "system OpenSSL lacks ML-KEM groups; falling back to classical FIPS groups"
+            );
+            connector.set_groups_list(FIPS_CLASSICAL_GROUPS)?;
+        }
         connector.set_alpn_protos(b"\x08http/1.1")?;
         Ok(connector.build())
     }
@@ -841,6 +856,85 @@ mod tests {
         assert_eq!(host("snapshotd-peers.snapshotd.svc:8443").unwrap(), NAME);
         for name in ["snapshotd-peers", ":8443", "snapshotd-peers:https", ""] {
             assert!(host(name).is_err(), "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_tls_requires_tls13_and_prefers_pq_with_fips_fallback() {
+        use openssl::ssl::SslVersion;
+
+        let ca = authority("snapshotd-peers-ca");
+        let daemon = holder(|_| Ok(())).await;
+        let id = files("pq-tls", &ca);
+        let held = revision("serving/qwen/held");
+
+        // A TLS 1.2-only server must be refused.
+        let (key, cert) = certificate(NAME, 2, Some(&ca));
+        let mut tls12 = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        tls12.set_private_key(&key).unwrap();
+        tls12.set_certificate(&cert).unwrap();
+        tls12
+            .set_max_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        let tls12 = Arc::new(tls12.build());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls12_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let ssl = openssl::ssl::Ssl::new(tls12.context()).unwrap();
+                let mut tls = SslStream::new(ssl, stream).unwrap();
+                let _ = Pin::new(&mut tls).accept().await;
+            }
+        });
+        assert!(inquire(tls12_addr, &id, &held).await.is_err());
+
+        // A classical FIPS P-384 TLS 1.3 server must still work via fallback.
+        let (key, cert) = certificate(NAME, 3, Some(&ca));
+        let mut classical = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        classical.set_private_key(&key).unwrap();
+        classical.set_certificate(&cert).unwrap();
+        classical
+            .set_min_proto_version(Some(SslVersion::TLS1_3))
+            .unwrap();
+        classical.set_groups_list("secp384r1").unwrap();
+        let classical = Arc::new(classical.build());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let classical_addr = listener.local_addr().unwrap();
+        let upstream = daemon.address;
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let ssl = openssl::ssl::Ssl::new(classical.context()).unwrap();
+                let mut tls = SslStream::new(ssl, stream).unwrap();
+                if Pin::new(&mut tls).accept().await.is_ok() {
+                    let mut up = TcpStream::connect(upstream).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
+                }
+            }
+        });
+        assert!(inquire(classical_addr, &id, &held).await.unwrap().held);
+
+        // When OpenSSL supports ML-KEM, a PQ-capable server must succeed with SecP256r1MLKEM768.
+        let (key, cert) = certificate(NAME, 4, Some(&ca));
+        let mut pq = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        pq.set_private_key(&key).unwrap();
+        pq.set_certificate(&cert).unwrap();
+        pq.set_min_proto_version(Some(SslVersion::TLS1_3)).unwrap();
+        if pq.set_groups_list("SecP256r1MLKEM768").is_ok() {
+            let pq = Arc::new(pq.build());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let pq_addr = listener.local_addr().unwrap();
+            let upstream = daemon.address;
+            tokio::spawn(async move {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let ssl = openssl::ssl::Ssl::new(pq.context()).unwrap();
+                    let mut tls = SslStream::new(ssl, stream).unwrap();
+                    if Pin::new(&mut tls).accept().await.is_ok() {
+                        let mut up = TcpStream::connect(upstream).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut tls, &mut up).await;
+                    }
+                }
+            });
+            assert!(inquire(pq_addr, &id, &held).await.unwrap().held);
         }
     }
 }
