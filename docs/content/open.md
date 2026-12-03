@@ -6,7 +6,7 @@ weight = 70
 nav = "Open"
 +++
 
-Checked against the code and upstream on 2026-11-25.
+Checked against the code and upstream on 2026-12-03.
 
 ## Daemon
 

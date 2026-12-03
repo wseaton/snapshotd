@@ -139,15 +139,23 @@ sequenceDiagram
   H-->>A: chunks over NIXL (RDMA or TCP), each encrypted with the key
 {% end %}
 
-- Daemons listen on localhost. Peers reach them through kube-rbac-proxy, which checks a projected
-  token (pod-bound, 10 minutes, audience `snapshotd-peers`) against the `snapshotd-peers`
-  ClusterRole.
-- The asker verifies the proxy's certificate against a cert-manager CA before sending its token.
-- Chunks go over NIXL, not the proxy, encrypted with a per-transfer AES-256-GCM key. File, offset
-  and length are authenticated.
-- A node pulls a revision once; pods starting together wait on that pull.
-- Each daemon has `--transfer-lanes` (default 2) concurrent transfers. A daemon with no free lane
-  answers busy; two daemons refusing each other back off by address.
+- Daemons listen on localhost. Peers reach them through kube-rbac-proxy over TLS 1.3
+  (`TLS_AES_256_GCM_SHA384`), which checks a projected token (pod-bound, 10 minutes, audience
+  `snapshotd-peers`) against the `snapshotd-peers` ClusterRole.
+- Peer TLS prefers FIPS-approved ML-KEM hybrid key exchange (`SecP384r1MLKEM1024`,
+  `SecP256r1MLKEM768`, plus `X25519MLKEM768` when OpenSSL FIPS mode is off), falling back to
+  `secp384r1`, and can be overridden with `--peer-tls-groups` (`SNAPSHOTD_PEER_TLS_GROUPS`).
+- The asker verifies the proxy's ECDSA P-384 certificate against a cert-manager CA before sending
+  its token.
+- Chunks go over NIXL, not the proxy, encrypted with a per-transfer AES-256-GCM key using
+  OpenSSL's FIPS 140-3 internal IV generation (`EVP_CTRL_AEAD_SET_IV_FIXED` +
+  `EVP_CTRL_GCM_IV_GEN`). File, offset and length are authenticated as AAD.
+- A node pulls or captures a revision once; pods of the same revision starting together wait on
+  that pull or capture instead of duplicating work.
+- Each daemon prewarms `--transfer-lanes` (default 2) RDMA lanes at startup and auto-selects active
+  InfiniBand ports in `UCX_NET_DEVICES` when unset (`--auto-ib-devices`, default on). A daemon with
+  no free lane answers busy; two daemons refusing each other back off by address. Peer pulls write
+  through a tmpfs fast path when the store is RAM-backed.
 
 ### Choosing a peer
 
@@ -186,18 +194,24 @@ of the template, so part of the revision. A class the node lacks means cold boot
 
 A class on a volume every node mounts holds one copy; nodes find it there without pulling.
 
-## Metrics
+## Metrics and probes
 
-Prometheus at `:9090/metrics` (`SNAPSHOTD_METRICS_LISTEN`). Stores are scanned and swept every
+Prometheus at `:9090/metrics` (`SNAPSHOTD_METRICS_LISTEN`), along with `/healthz` and `/readyz`
+(`/readyz` returns 200 once peer RDMA lanes finish warming). Stores are scanned and swept every
 `SNAPSHOTD_SWEEP_S` seconds (600).
 
 | Metric | Labels | Counts |
 | --- | --- | --- |
 | `snapshotd_pods_total` | `namespace`, `workload`, `how` | Pods brought up: `restore`, `capture`, `cold_boot`, `started_earlier` |
 | `snapshotd_pod_failures_total` | `namespace`, `workload` | Failed attempts |
+| `snapshotd_in_flight_pods` | `state` | Pods currently in a bring-up phase on this node |
 | `snapshotd_condemned_images_total` | `namespace`, `workload` | Checkpoints removed after pods failed to restore them in a row |
 | `snapshotd_abandoned_revisions_total` | `namespace`, `workload` | Revisions whose captures stopped after a recapture was condemned |
 | `snapshotd_step_seconds` | `step` | `cold_boot`, `checkpoint`, `restore`, `pull` |
+| `snapshotd_phase_seconds`, `snapshotd_phase_failures_total` | `phase` | Duration and failures of each checkpoint or restore sub-phase |
+| `snapshotd_peer_transfer_bytes_total`, `snapshotd_peer_transfers_total` | `direction` (`outcome`) | Peer checkpoint bytes and transfers sent or received |
+| `snapshotd_peer_lanes_busy`, `snapshotd_peer_lanes_total` | | Peer RDMA transfer lanes in use and configured |
+| `snapshotd_peer_lane_init_seconds` | | Time to initialize and register a peer RDMA lane |
 | `snapshotd_store_bytes`, `snapshotd_store_revisions` | `class`, `namespace`, `workload` | What a class holds |
 | `snapshotd_store_free_bytes` | `class` | Free space |
 | `snapshotd_swept_revisions_total`, `snapshotd_swept_bytes_total` | `class` | Removed past retention |
