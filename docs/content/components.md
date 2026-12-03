@@ -46,8 +46,11 @@ What `snapshotd` uses:
 - Ghost files, for unlinked files still open (the CPU KV offload region).
 - Dynamo's `snapshot_inet_remap.so` plugin to rewrite socket addresses when the pod IP changes.
 
-The build is the one in Dynamo's agent image (criu-dev `1a935857`), plus
-[`patches/criu`](https://github.com/wseaton/snapshotd/tree/main/patches/criu) for SELinux labels.
+The build is criu-dev `1a935857` plus
+[`patches/criu`](https://github.com/wseaton/snapshotd/tree/main/patches/criu) for SELinux labels,
+packaged in the slim [`snapshot-tools`](https://github.com/wseaton/snapshotd/tree/main/images/snapshot-tools)
+image (built on AlmaLinux 9 / `glibc 2.34` so its binaries run in both RHEL/UBI 9 and Ubuntu 22.04+
+workload pods).
 
 ## cuInterpose
 
@@ -90,8 +93,9 @@ of the pod it was checkpointed in.
   container, its PID and its OCI spec.
 - **Kubelet PodResources**, a node-local gRPC socket, lists which GPUs each pod was allocated.
 - **[kube-rbac-proxy](https://github.com/brancz/kube-rbac-proxy)** sits in front of each daemon's
-  peer API. It checks a caller's ServiceAccount token with `TokenReview` and its permissions with
-  `SubjectAccessReview`, so daemons authenticate each other with plain Kubernetes RBAC.
+  peer API over TLS 1.3 (with hybrid post-quantum key exchange). It checks a caller's ServiceAccount
+  token with `TokenReview` and its permissions with `SubjectAccessReview`, so daemons authenticate
+  each other with plain Kubernetes RBAC.
 - **KServe `LLMInferenceServiceConfig`** layers are merged into a service's pod template. The
   `snapshotd` layer is how a KServe service opts in without a webhook.
 
