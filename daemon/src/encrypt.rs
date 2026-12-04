@@ -5,10 +5,10 @@
 //! stays within the FIPS 140-3 (NIST SP 800-38D) module boundary.
 use std::ffi::{c_int, c_void};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use foreign_types::ForeignType;
@@ -26,7 +26,7 @@ const SEAL_MAGIC: &[u8; 8] = b"SNPENC01";
 const SEAL_HEADER_BYTES: usize = 16;
 const FRAME_OVERHEAD: usize = NONCE_BYTES + TAG_BYTES;
 const FRAME_BYTES: usize = 4 << 20;
-const SEAL_WORKERS: usize = 8;
+const MAX_SEAL_WORKERS: usize = 16;
 
 // OpenSSL EVP_CTRL_* constants (stable across OpenSSL 1.1/3.x/4.x, not
 // re-exported by openssl-sys).
@@ -242,16 +242,49 @@ pub fn is_sealed_path(rel: &str) -> bool {
         || rel.starts_with("shm/")
 }
 
-fn frame_aad(rel: &str, frame_idx: u64, frame_len: usize, total_len: u64) -> Result<[u8; 56]> {
+fn seal_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(8)
+        .clamp(1, MAX_SEAL_WORKERS)
+}
+
+fn draw_worker_prefixes(count: usize) -> Result<Vec<u32>> {
+    // Draw distinct random 4-byte fixed IV prefixes per worker so repeated
+    // seal_dir calls under a persistent --store-key-file never collide.
+    let mut prefixes = Vec::with_capacity(count);
+    while prefixes.len() < count {
+        let mut raw = [0u8; 4];
+        openssl::rand::rand_bytes(&mut raw).context("generate seal worker prefix")?;
+        let id = u32::from_be_bytes(raw);
+        if !prefixes.contains(&id) {
+            prefixes.push(id);
+        }
+    }
+    Ok(prefixes)
+}
+
+fn path_hash(rel: &str) -> Result<[u8; 32]> {
     let mut hasher = Hasher::new(MessageDigest::sha256())?;
     hasher.update(rel.as_bytes())?;
-    let path_hash = hasher.finish()?;
+    let digest = hasher.finish()?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
+fn frame_aad_from_hash(
+    hash: &[u8; 32],
+    frame_idx: u64,
+    frame_len: usize,
+    total_len: u64,
+) -> [u8; 56] {
     let mut aad = [0u8; 56];
-    aad[..32].copy_from_slice(&path_hash);
+    aad[..32].copy_from_slice(hash);
     aad[32..40].copy_from_slice(&frame_idx.to_be_bytes());
     aad[40..48].copy_from_slice(&(frame_len as u64).to_be_bytes());
     aad[48..56].copy_from_slice(&total_len.to_be_bytes());
-    Ok(aad)
+    aad
 }
 
 fn read_seal_header(file: &File) -> Result<u64> {
@@ -271,44 +304,141 @@ pub fn sealed_plaintext_len(file: &File) -> Result<u64> {
     read_seal_header(file)
 }
 
-fn seal_file(
+fn seal_small_file(
     src_path: &Path,
     rel: &str,
+    total_len: u64,
     enc: &mut WorkerEncryptor,
     buf: &mut Vec<u8>,
 ) -> Result<()> {
-    let mut input = File::open(src_path)
+    let input = File::open(src_path)
         .with_context(|| format!("open {} for encryption", src_path.display()))?;
-    let total_len = input.metadata()?.len();
     let tmp_path = src_path.with_extension("sealing");
     let mut output =
         File::create(&tmp_path).with_context(|| format!("create {}", tmp_path.display()))?;
-    output.write_all(SEAL_MAGIC)?;
-    output.write_all(&total_len.to_be_bytes())?;
-
-    let mut remaining = total_len;
-    let mut frame_idx = 0u64;
-    while remaining > 0 {
-        let len = remaining.min(FRAME_BYTES as u64) as usize;
-        buf.resize(len, 0);
-        input.read_exact(buf)?;
-        let aad = frame_aad(rel, frame_idx, len, total_len)?;
-        let tag = enc.encrypt_aad(&aad, buf)?;
-        output.write_all(&tag.nonce)?;
-        output.write_all(&tag.mac)?;
-        output.write_all(buf)?;
-        remaining -= len as u64;
-        frame_idx += 1;
-    }
+    let res = (|| -> Result<()> {
+        output.write_all(SEAL_MAGIC)?;
+        output.write_all(&total_len.to_be_bytes())?;
+        if total_len > 0 {
+            let len = total_len as usize;
+            let hash = path_hash(rel)?;
+            buf.resize(FRAME_OVERHEAD + len, 0);
+            input.read_exact_at(&mut buf[FRAME_OVERHEAD..FRAME_OVERHEAD + len], 0)?;
+            let aad = frame_aad_from_hash(&hash, 0, len, total_len);
+            let tag = enc.encrypt_aad(&aad, &mut buf[FRAME_OVERHEAD..FRAME_OVERHEAD + len])?;
+            buf[..NONCE_BYTES].copy_from_slice(&tag.nonce);
+            buf[NONCE_BYTES..FRAME_OVERHEAD].copy_from_slice(&tag.mac);
+            output.write_all(&buf[..FRAME_OVERHEAD + len])?;
+        }
+        output.flush()?;
+        Ok(())
+    })();
     drop(input);
-    output.flush()?;
     drop(output);
+    if let Err(error) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
     fs::rename(&tmp_path, src_path)
         .with_context(|| format!("replace {} with encrypted file", src_path.display()))?;
     Ok(())
 }
 
-fn unseal_file(
+fn seal_large_file(
+    src_path: &Path,
+    rel: &str,
+    total_len: u64,
+    key: &StoreKey,
+    max_workers: usize,
+) -> Result<()> {
+    let input = File::open(src_path)
+        .with_context(|| format!("open {} for encryption", src_path.display()))?;
+    let frames = total_len.div_ceil(FRAME_BYTES as u64);
+    let expected_len = SEAL_HEADER_BYTES as u64 + frames * FRAME_OVERHEAD as u64 + total_len;
+    let tmp_path = src_path.with_extension("sealing");
+    let output =
+        File::create(&tmp_path).with_context(|| format!("create {}", tmp_path.display()))?;
+
+    let res = (|| -> Result<()> {
+        output.set_len(expected_len)?;
+        let mut header = [0u8; SEAL_HEADER_BYTES];
+        header[..8].copy_from_slice(SEAL_MAGIC);
+        header[8..16].copy_from_slice(&total_len.to_be_bytes());
+        output.write_all_at(&header, 0)?;
+
+        let hash = path_hash(rel)?;
+        let workers = (frames as usize).min(max_workers).max(1);
+        let prefixes = draw_worker_prefixes(workers)?;
+        let next_frame = AtomicU64::new(0);
+        let failed = AtomicBool::new(false);
+
+        std::thread::scope(|scope| -> Result<()> {
+            let handles: Vec<_> = prefixes
+                .into_iter()
+                .map(|worker_id| {
+                    let input = &input;
+                    let output = &output;
+                    let next_frame = &next_frame;
+                    let failed = &failed;
+                    scope.spawn(move || -> Result<()> {
+                        let mut enc = WorkerEncryptor::new(key.as_transfer_key(), worker_id)?;
+                        let mut buf = vec![0u8; FRAME_OVERHEAD + FRAME_BYTES];
+                        loop {
+                            if failed.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            let frame_idx = next_frame.fetch_add(1, Ordering::Relaxed);
+                            if frame_idx >= frames {
+                                return Ok(());
+                            }
+                            let plain_offset = frame_idx * FRAME_BYTES as u64;
+                            let len = (total_len - plain_offset).min(FRAME_BYTES as u64) as usize;
+                            let disk_offset = SEAL_HEADER_BYTES as u64
+                                + frame_idx * (FRAME_OVERHEAD + FRAME_BYTES) as u64;
+                            let work = (|| -> Result<()> {
+                                input.read_exact_at(
+                                    &mut buf[FRAME_OVERHEAD..FRAME_OVERHEAD + len],
+                                    plain_offset,
+                                )?;
+                                let aad = frame_aad_from_hash(&hash, frame_idx, len, total_len);
+                                let tag = enc.encrypt_aad(
+                                    &aad,
+                                    &mut buf[FRAME_OVERHEAD..FRAME_OVERHEAD + len],
+                                )?;
+                                buf[..NONCE_BYTES].copy_from_slice(&tag.nonce);
+                                buf[NONCE_BYTES..FRAME_OVERHEAD].copy_from_slice(&tag.mac);
+                                output.write_all_at(&buf[..FRAME_OVERHEAD + len], disk_offset)?;
+                                Ok(())
+                            })();
+                            if let Err(error) = work {
+                                failed.store(true, Ordering::Relaxed);
+                                return Err(error);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("seal frame worker panicked"))??;
+            }
+            Ok(())
+        })
+    })();
+
+    drop(input);
+    drop(output);
+    if let Err(error) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    fs::rename(&tmp_path, src_path)
+        .with_context(|| format!("replace {} with encrypted file", src_path.display()))?;
+    Ok(())
+}
+
+fn unseal_small_file(
     src_path: &Path,
     dst_path: &Path,
     rel: &str,
@@ -332,28 +462,134 @@ fn unseal_file(
     }
     let mut output =
         File::create(dst_path).with_context(|| format!("create {}", dst_path.display()))?;
-    let mut disk_offset = SEAL_HEADER_BYTES as u64;
-    let mut remaining = total_len;
-    let mut frame_idx = 0u64;
-    while remaining > 0 {
-        let len = remaining.min(FRAME_BYTES as u64) as usize;
-        let mut meta = [0u8; FRAME_OVERHEAD];
-        input.read_exact_at(&mut meta, disk_offset)?;
-        let tag = Tag {
-            nonce: meta[..NONCE_BYTES].try_into().unwrap(),
-            mac: meta[NONCE_BYTES..].try_into().unwrap(),
-        };
-        buf.resize(len, 0);
-        input.read_exact_at(buf, disk_offset + FRAME_OVERHEAD as u64)?;
-        let aad = frame_aad(rel, frame_idx, len, total_len)?;
-        dec.decrypt_aad(key.as_transfer_key(), &tag, &aad, buf)
+    if total_len > 0 {
+        let hash = path_hash(rel)?;
+        let mut disk_offset = SEAL_HEADER_BYTES as u64;
+        let mut remaining = total_len;
+        let mut frame_idx = 0u64;
+        while remaining > 0 {
+            let len = remaining.min(FRAME_BYTES as u64) as usize;
+            buf.resize(FRAME_OVERHEAD + len, 0);
+            input.read_exact_at(&mut buf[..FRAME_OVERHEAD + len], disk_offset)?;
+            let tag = Tag {
+                nonce: buf[..NONCE_BYTES].try_into().unwrap(),
+                mac: buf[NONCE_BYTES..FRAME_OVERHEAD].try_into().unwrap(),
+            };
+            let aad = frame_aad_from_hash(&hash, frame_idx, len, total_len);
+            dec.decrypt_aad(
+                key.as_transfer_key(),
+                &tag,
+                &aad,
+                &mut buf[FRAME_OVERHEAD..FRAME_OVERHEAD + len],
+            )
             .with_context(|| format!("decrypt {rel} frame {frame_idx}"))?;
-        output.write_all(buf)?;
-        disk_offset += (FRAME_OVERHEAD + len) as u64;
-        remaining -= len as u64;
-        frame_idx += 1;
+            output.write_all(&buf[FRAME_OVERHEAD..FRAME_OVERHEAD + len])?;
+            disk_offset += (FRAME_OVERHEAD + len) as u64;
+            remaining -= len as u64;
+            frame_idx += 1;
+        }
     }
     output.flush()?;
+    Ok(())
+}
+
+fn unseal_large_file(
+    src_path: &Path,
+    dst_path: &Path,
+    rel: &str,
+    key: &StoreKey,
+    max_workers: usize,
+) -> Result<()> {
+    let input = File::open(src_path)
+        .with_context(|| format!("open {} for decryption", src_path.display()))?;
+    let file_len = input.metadata()?.len();
+    let total_len = read_seal_header(&input)?;
+    let frames = total_len.div_ceil(FRAME_BYTES as u64);
+    let expected_len = SEAL_HEADER_BYTES as u64 + frames * FRAME_OVERHEAD as u64 + total_len;
+    ensure!(
+        file_len == expected_len,
+        "encrypted file {} has size {file_len}, expected {expected_len}",
+        src_path.display()
+    );
+    if let Some(parent) = dst_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let output =
+        File::create(dst_path).with_context(|| format!("create {}", dst_path.display()))?;
+
+    let res = (|| -> Result<()> {
+        output.set_len(total_len)?;
+        let hash = path_hash(rel)?;
+        let workers = (frames as usize).min(max_workers).max(1);
+        let next_frame = AtomicU64::new(0);
+        let failed = AtomicBool::new(false);
+
+        std::thread::scope(|scope| -> Result<()> {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let input = &input;
+                    let output = &output;
+                    let next_frame = &next_frame;
+                    let failed = &failed;
+                    scope.spawn(move || -> Result<()> {
+                        let mut dec = WorkerDecryptor::new()?;
+                        let mut buf = vec![0u8; FRAME_OVERHEAD + FRAME_BYTES];
+                        loop {
+                            if failed.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            let frame_idx = next_frame.fetch_add(1, Ordering::Relaxed);
+                            if frame_idx >= frames {
+                                return Ok(());
+                            }
+                            let plain_offset = frame_idx * FRAME_BYTES as u64;
+                            let len = (total_len - plain_offset).min(FRAME_BYTES as u64) as usize;
+                            let disk_offset = SEAL_HEADER_BYTES as u64
+                                + frame_idx * (FRAME_OVERHEAD + FRAME_BYTES) as u64;
+                            let work = (|| -> Result<()> {
+                                input
+                                    .read_exact_at(&mut buf[..FRAME_OVERHEAD + len], disk_offset)?;
+                                let tag = Tag {
+                                    nonce: buf[..NONCE_BYTES].try_into().unwrap(),
+                                    mac: buf[NONCE_BYTES..FRAME_OVERHEAD].try_into().unwrap(),
+                                };
+                                let aad = frame_aad_from_hash(&hash, frame_idx, len, total_len);
+                                dec.decrypt_aad(
+                                    key.as_transfer_key(),
+                                    &tag,
+                                    &aad,
+                                    &mut buf[FRAME_OVERHEAD..FRAME_OVERHEAD + len],
+                                )
+                                .with_context(|| format!("decrypt {rel} frame {frame_idx}"))?;
+                                output.write_all_at(
+                                    &buf[FRAME_OVERHEAD..FRAME_OVERHEAD + len],
+                                    plain_offset,
+                                )?;
+                                Ok(())
+                            })();
+                            if let Err(error) = work {
+                                failed.store(true, Ordering::Relaxed);
+                                return Err(error);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("unseal frame worker panicked"))??;
+            }
+            Ok(())
+        })
+    })();
+
+    drop(input);
+    drop(output);
+    if let Err(error) = res {
+        let _ = fs::remove_file(dst_path);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -379,6 +615,7 @@ pub fn read_sealed_range(
         "sealed read of {rel} at {offset}+{} exceeds plaintext length {total_len}",
         out.len()
     );
+    let hash = path_hash(rel)?;
     let mut pos = offset;
     let mut written = 0usize;
     let mut scratch = Vec::new();
@@ -390,24 +627,29 @@ pub fn read_sealed_range(
         let take = (frame_len - in_frame).min(out.len() - written);
         let disk_offset =
             SEAL_HEADER_BYTES as u64 + frame_idx * (FRAME_OVERHEAD + FRAME_BYTES) as u64;
-        let mut meta = [0u8; FRAME_OVERHEAD];
-        file.read_exact_at(&mut meta, disk_offset)?;
-        let tag = Tag {
-            nonce: meta[..NONCE_BYTES].try_into().unwrap(),
-            mac: meta[NONCE_BYTES..].try_into().unwrap(),
-        };
-        let aad = frame_aad(rel, frame_idx, frame_len, total_len)?;
+        let aad = frame_aad_from_hash(&hash, frame_idx, frame_len, total_len);
         if in_frame == 0 && take == frame_len {
+            let mut meta = [0u8; FRAME_OVERHEAD];
+            file.read_exact_at(&mut meta, disk_offset)?;
+            let tag = Tag {
+                nonce: meta[..NONCE_BYTES].try_into().unwrap(),
+                mac: meta[NONCE_BYTES..].try_into().unwrap(),
+            };
             let dst = &mut out[written..written + frame_len];
             file.read_exact_at(dst, disk_offset + FRAME_OVERHEAD as u64)?;
             dec.decrypt_aad(key.as_transfer_key(), &tag, &aad, dst)
                 .with_context(|| format!("decrypt {rel} frame {frame_idx}"))?;
         } else {
-            scratch.resize(frame_len, 0);
-            file.read_exact_at(&mut scratch, disk_offset + FRAME_OVERHEAD as u64)?;
-            dec.decrypt_aad(key.as_transfer_key(), &tag, &aad, &mut scratch)
+            scratch.resize(FRAME_OVERHEAD + frame_len, 0);
+            file.read_exact_at(&mut scratch, disk_offset)?;
+            let tag = Tag {
+                nonce: scratch[..NONCE_BYTES].try_into().unwrap(),
+                mac: scratch[NONCE_BYTES..FRAME_OVERHEAD].try_into().unwrap(),
+            };
+            let body = &mut scratch[FRAME_OVERHEAD..FRAME_OVERHEAD + frame_len];
+            dec.decrypt_aad(key.as_transfer_key(), &tag, &aad, body)
                 .with_context(|| format!("decrypt {rel} frame {frame_idx}"))?;
-            out[written..written + take].copy_from_slice(&scratch[in_frame..in_frame + take]);
+            out[written..written + take].copy_from_slice(&body[in_frame..in_frame + take]);
         }
         pos += take as u64;
         written += take;
@@ -438,6 +680,8 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) -> R
 }
 
 /// Encrypt all sensitive files (`img/*`, `shm/*`, `server.log`) in `dir` in place.
+/// Small files (<= 1 frame) are encrypted in parallel across files; multi-frame
+/// files (such as CRIU `pages-*.img`) are encrypted in parallel across 4 MiB frames.
 pub fn seal_dir(dir: &Path, key: &StoreKey) -> Result<()> {
     let mut files = Vec::new();
     collect_files(dir, dir, &mut files)?;
@@ -445,59 +689,85 @@ pub fn seal_dir(dir: &Path, key: &StoreKey) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    let workers = files.len().min(SEAL_WORKERS);
-    // Draw distinct random 4-byte fixed IV prefixes per worker so repeated
-    // seal_dir calls under a persistent --store-key-file never collide.
-    let mut prefixes = Vec::with_capacity(workers);
-    while prefixes.len() < workers {
-        let mut raw = [0u8; 4];
-        openssl::rand::rand_bytes(&mut raw).context("generate seal worker prefix")?;
-        let id = u32::from_be_bytes(raw);
-        if !prefixes.contains(&id) {
-            prefixes.push(id);
+    let mut small = Vec::new();
+    let mut large = Vec::new();
+    for (path, rel) in files {
+        let len = fs::metadata(&path)
+            .with_context(|| format!("stat {}", path.display()))?
+            .len();
+        if len > FRAME_BYTES as u64 {
+            large.push((path, rel, len));
+        } else {
+            small.push((path, rel, len));
         }
     }
-    let queue = Mutex::new(files.into_iter());
-    std::thread::scope(|scope| -> Result<()> {
-        let handles: Vec<_> = prefixes
-            .into_iter()
-            .map(|worker_id| {
-                let queue = &queue;
-                scope.spawn(move || -> Result<()> {
-                    let mut enc = WorkerEncryptor::new(key.as_transfer_key(), worker_id)?;
-                    let mut buf = Vec::new();
-                    loop {
-                        let next = queue
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("seal queue poisoned"))?
-                            .next();
-                        let Some((path, rel)) = next else {
-                            return Ok(());
-                        };
-                        seal_file(&path, &rel, &mut enc, &mut buf)?;
-                    }
+    let max_workers = seal_workers();
+    if !small.is_empty() {
+        let workers = small.len().min(max_workers);
+        let prefixes = draw_worker_prefixes(workers)?;
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        std::thread::scope(|scope| -> Result<()> {
+            let handles: Vec<_> = prefixes
+                .into_iter()
+                .map(|worker_id| {
+                    let small = &small;
+                    let next = &next;
+                    let failed = &failed;
+                    scope.spawn(move || -> Result<()> {
+                        let mut enc = WorkerEncryptor::new(key.as_transfer_key(), worker_id)?;
+                        let mut buf = Vec::new();
+                        loop {
+                            if failed.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some((path, rel, len)) = small.get(idx) else {
+                                return Ok(());
+                            };
+                            if let Err(error) = seal_small_file(path, rel, *len, &mut enc, &mut buf)
+                            {
+                                failed.store(true, Ordering::Relaxed);
+                                return Err(error);
+                            }
+                        }
+                    })
                 })
-            })
-            .collect();
-        for handle in handles {
-            handle
-                .join()
-                .map_err(|_| anyhow::anyhow!("seal worker panicked"))??;
-        }
-        Ok(())
-    })
+                .collect();
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("seal worker panicked"))??;
+            }
+            Ok(())
+        })?;
+    }
+    for (path, rel, len) in large {
+        seal_large_file(&path, &rel, len, key, max_workers)?;
+    }
+    Ok(())
 }
 
 /// Decrypt a sealed checkpoint directory `src` into `dst` (copying unsealed
-/// metadata files like `manifest.json` verbatim).
+/// metadata files like `manifest.json` verbatim). Multi-frame files are
+/// decrypted in parallel across 4 MiB frames.
 pub fn unseal_dir(src: &Path, dst: &Path, key: &StoreKey) -> Result<()> {
     fs::create_dir_all(dst).with_context(|| format!("create {}", dst.display()))?;
     let mut files = Vec::new();
     collect_files(src, src, &mut files)?;
-    let mut sealed = Vec::new();
+    let mut small = Vec::new();
+    let mut large = Vec::new();
+    let single_frame_max = (SEAL_HEADER_BYTES + FRAME_OVERHEAD + FRAME_BYTES) as u64;
     for (path, rel) in files {
         if is_sealed_path(&rel) {
-            sealed.push((path, rel));
+            let len = fs::metadata(&path)
+                .with_context(|| format!("stat {}", path.display()))?
+                .len();
+            if len > single_frame_max {
+                large.push((path, rel));
+            } else {
+                small.push((path, rel));
+            }
         } else {
             let target = dst.join(&rel);
             if let Some(parent) = target.parent() {
@@ -507,39 +777,52 @@ pub fn unseal_dir(src: &Path, dst: &Path, key: &StoreKey) -> Result<()> {
                 .with_context(|| format!("copy {} to {}", path.display(), target.display()))?;
         }
     }
-    if sealed.is_empty() {
-        return Ok(());
-    }
-    let workers = sealed.len().min(SEAL_WORKERS);
-    let queue = Mutex::new(sealed.into_iter());
-    std::thread::scope(|scope| -> Result<()> {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                let queue = &queue;
-                scope.spawn(move || -> Result<()> {
-                    let mut dec = WorkerDecryptor::new()?;
-                    let mut buf = Vec::new();
-                    loop {
-                        let next = queue
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("unseal queue poisoned"))?
-                            .next();
-                        let Some((path, rel)) = next else {
-                            return Ok(());
-                        };
-                        let target = dst.join(&rel);
-                        unseal_file(&path, &target, &rel, key, &mut dec, &mut buf)?;
-                    }
+    let max_workers = seal_workers();
+    if !small.is_empty() {
+        let workers = small.len().min(max_workers);
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        std::thread::scope(|scope| -> Result<()> {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let small = &small;
+                    let next = &next;
+                    let failed = &failed;
+                    scope.spawn(move || -> Result<()> {
+                        let mut dec = WorkerDecryptor::new()?;
+                        let mut buf = Vec::new();
+                        loop {
+                            if failed.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some((path, rel)) = small.get(idx) else {
+                                return Ok(());
+                            };
+                            let target = dst.join(rel);
+                            if let Err(error) =
+                                unseal_small_file(path, &target, rel, key, &mut dec, &mut buf)
+                            {
+                                failed.store(true, Ordering::Relaxed);
+                                return Err(error);
+                            }
+                        }
+                    })
                 })
-            })
-            .collect();
-        for handle in handles {
-            handle
-                .join()
-                .map_err(|_| anyhow::anyhow!("unseal worker panicked"))??;
-        }
-        Ok(())
-    })
+                .collect();
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("unseal worker panicked"))??;
+            }
+            Ok(())
+        })?;
+    }
+    for (path, rel) in large {
+        let target = dst.join(&rel);
+        unseal_large_file(&path, &target, &rel, key, max_workers)?;
+    }
+    Ok(())
 }
 
 impl TransferKey {
@@ -753,6 +1036,57 @@ mod tests {
         // Truncation (like e2e/run.sh condemn test) fails.
         fs::write(src.join("img/pages-1.img"), b"").unwrap();
         assert!(unseal_dir(&src, &root.join("trunc"), &key).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parallel_multi_frame_seal_unseal_round_trips_and_detects_mid_frame_tamper() {
+        use crate::encrypt::{
+            FRAME_BYTES, FRAME_OVERHEAD, SEAL_HEADER_BYTES, StoreKey, seal_dir, unseal_dir,
+        };
+        use std::fs;
+        use std::os::unix::fs::FileExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "snapshotd-parallel-seal-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("img")).unwrap();
+
+        // 5 full 4 MiB frames + partial trailing frame to exercise multiple frame workers.
+        let len = FRAME_BYTES * 5 + 7777;
+        let plain: Vec<u8> = (0..len).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+        fs::write(src.join("img/pages-1.img"), &plain).unwrap();
+
+        let key = StoreKey::ephemeral().unwrap();
+        seal_dir(&src, &key).unwrap();
+        unseal_dir(&src, &dst, &key).unwrap();
+        assert_eq!(fs::read(dst.join("img/pages-1.img")).unwrap(), plain);
+
+        // Flip a byte in frame 3 and verify unseal fails and removes partial output.
+        let tampered_dst = root.join("tampered");
+        let sealed_path = src.join("img/pages-1.img");
+        let frame3_body = SEAL_HEADER_BYTES as u64
+            + 3 * (FRAME_OVERHEAD + FRAME_BYTES) as u64
+            + FRAME_OVERHEAD as u64
+            + 123;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&sealed_path)
+            .unwrap();
+        let mut b = [0u8; 1];
+        file.read_exact_at(&mut b, frame3_body).unwrap();
+        b[0] ^= 0xff;
+        file.write_all_at(&b, frame3_body).unwrap();
+        drop(file);
+
+        assert!(unseal_dir(&src, &tampered_dst, &key).is_err());
+        assert!(!tampered_dst.join("img/pages-1.img").exists());
 
         let _ = fs::remove_dir_all(&root);
     }
