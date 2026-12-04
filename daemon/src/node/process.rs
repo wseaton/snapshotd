@@ -99,6 +99,78 @@ pub async fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     .await
 }
 
+/// Copy directory tree `from` into `to` while enforcing a strict cumulative
+/// regular-file byte budget. Refuses to follow symlinks (copies them as
+/// symlinks) and aborts immediately if `max_bytes` would be exceeded.
+pub async fn copy_tree_bounded(from: &Path, to: &Path, max_bytes: u64) -> Result<u64> {
+    let from = from.to_path_buf();
+    let to = to.to_path_buf();
+    blocking(move || copy_tree_bounded_sync(&from, &to, max_bytes)).await
+}
+
+fn copy_tree_bounded_sync(from: &Path, to: &Path, max_bytes: u64) -> Result<u64> {
+    fs::create_dir_all(to).with_context(|| format!("create {}", to.display()))?;
+    let mut copied = 0u64;
+    copy_dir_bounded(from, to, max_bytes, &mut copied)?;
+    Ok(copied)
+}
+
+fn copy_dir_bounded(from: &Path, to: &Path, max_bytes: u64, copied: &mut u64) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+
+    for entry in fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
+        let entry = entry.with_context(|| format!("read entry in {}", from.display()))?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src).with_context(|| format!("stat {}", src.display()))?;
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            fs::create_dir_all(&dst).with_context(|| format!("create {}", dst.display()))?;
+            let _ =
+                fs::set_permissions(&dst, fs::Permissions::from_mode(meta.permissions().mode()));
+            copy_dir_bounded(&src, &dst, max_bytes, copied)?;
+        } else if ft.is_symlink() {
+            let target =
+                fs::read_link(&src).with_context(|| format!("read link {}", src.display()))?;
+            std::os::unix::fs::symlink(&target, &dst)
+                .with_context(|| format!("symlink {}", dst.display()))?;
+        } else if ft.is_file() {
+            let declared = meta.len();
+            ensure!(
+                copied.saturating_add(declared) <= max_bytes,
+                "copying {} ({declared} bytes) would exceed byte budget of {max_bytes} bytes",
+                src.display()
+            );
+            let mut reader =
+                fs::File::open(&src).with_context(|| format!("open {}", src.display()))?;
+            let mut writer =
+                fs::File::create(&dst).with_context(|| format!("create {}", dst.display()))?;
+            let mut buf = [0u8; 256 * 1024];
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .with_context(|| format!("read {}", src.display()))?;
+                if n == 0 {
+                    break;
+                }
+                *copied = copied.saturating_add(n as u64);
+                ensure!(
+                    *copied <= max_bytes,
+                    "copying {} exceeded byte budget of {max_bytes} bytes",
+                    src.display()
+                );
+                writer
+                    .write_all(&buf[..n])
+                    .with_context(|| format!("write {}", dst.display()))?;
+            }
+            let _ =
+                fs::set_permissions(&dst, fs::Permissions::from_mode(meta.permissions().mode()));
+        }
+    }
+    Ok(())
+}
+
 pub async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -167,5 +239,33 @@ mod tests {
             .unwrap();
         assert!(started.elapsed() >= std::time::Duration::from_millis(150));
         reaper.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn copy_tree_bounded_enforces_byte_budget_and_preserves_symlinks() {
+        let base = std::env::temp_dir().join(format!("snapshotd-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.bin"), vec![1u8; 64]).unwrap();
+        std::fs::write(src.join("sub/b.bin"), vec![2u8; 64]).unwrap();
+        std::os::unix::fs::symlink("a.bin", src.join("link")).unwrap();
+
+        let copied = super::copy_tree_bounded(&src, &dst, 128).await.unwrap();
+        assert_eq!(copied, 128);
+        assert_eq!(std::fs::read(dst.join("sub/b.bin")).unwrap().len(), 64);
+        assert_eq!(
+            std::fs::read_link(dst.join("link")).unwrap(),
+            std::path::PathBuf::from("a.bin")
+        );
+
+        let dst_over = base.join("dst-over");
+        assert!(
+            super::copy_tree_bounded(&src, &dst_over, 100)
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
