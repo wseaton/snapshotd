@@ -215,7 +215,7 @@ pub struct Class {
 }
 
 fn active_limit_bytes(gib: Option<u64>) -> Option<u64> {
-    gib.filter(|&v| v > 0).map(|v| v.saturating_shl(30))
+    gib.filter(|&v| v > 0).map(|v| v.saturating_mul(1 << 30))
 }
 
 fn has_active_staging(revision_dir: &Path) -> bool {
@@ -252,7 +252,7 @@ impl Class {
 
     /// Whether a checkpoint of `revision` may be taken now.
     pub fn room(&self, revision: &RevisionKey) -> Result<()> {
-        ensure_room(&self.dir, self.min_free_gib.saturating_shl(30))?;
+        ensure_room(&self.dir, self.min_free_gib.saturating_mul(1 << 30))?;
         if let Some(limit) = self.store_limit_bytes() {
             let held = directory_bytes(&self.dir);
             ensure!(
@@ -288,7 +288,7 @@ impl Class {
     /// class's limits, evicting other LRU revisions if needed.
     pub fn check_publish(&self, revision: &RevisionKey) -> Result<(Result<()>, Vec<Eviction>)> {
         let within_limits = || -> Result<()> {
-            ensure_room(&self.dir, self.min_free_gib.saturating_shl(30))?;
+            ensure_room(&self.dir, self.min_free_gib.saturating_mul(1 << 30))?;
             if let Some(limit) = self.store_limit_bytes() {
                 let held = directory_bytes(&self.dir);
                 ensure!(
@@ -321,7 +321,7 @@ impl Class {
     /// without violating `min_free_gib`, `store_limit_gib`, or `namespace_limit_gib`.
     pub fn available_budget(&self, revision: &RevisionKey) -> Result<u64> {
         let mut budget =
-            free_bytes(&self.dir)?.saturating_sub(self.min_free_gib.saturating_shl(30));
+            free_bytes(&self.dir)?.saturating_sub(self.min_free_gib.saturating_mul(1 << 30));
         if let Some(limit) = self.store_limit_bytes() {
             let held = directory_bytes(&self.dir);
             budget = budget.min(limit.saturating_sub(held));
@@ -413,7 +413,7 @@ impl Class {
         }
 
         // 3. Low filesystem free-space eviction.
-        let min_free = self.min_free_gib.saturating_shl(30);
+        let min_free = self.min_free_gib.saturating_mul(1 << 30);
         if min_free > 0 {
             for (idx, (_, revision, dir, _)) in candidates.iter().enumerate() {
                 if !alive[idx] {
