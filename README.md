@@ -157,14 +157,14 @@ checkpoint class):
 | --- | --- | --- | --- | --- | --- |
 | 6.0 GB (5.6 GiB) | In-transit only | `--store-encrypt=false` | 2.02 s (23.7 Gbit/s) | 2.05 s | 2.09 s (CRIU 2.08 s) |
 | 6.0 GB (5.6 GiB) | Full (default) | `--store-encrypt=true` | 2.91 s (16.5 Gbit/s) | 7.98 s (+5.05 s seal) | 4.68 s (2.55 s decrypt + 2.13 s CRIU) |
-| 68.7 GB (64.0 GiB) | In-transit only | `--store-encrypt=false` | 20.39 s (27.0 Gbit/s) | 20.42 s | 23.89 s (CRIU 23.88 s) |
-| 68.7 GB (64.0 GiB) | Full (default) | `--store-encrypt=true` | 21.11 s (26.0 Gbit/s) | 72.65 s (+51.5 s seal) | 55.46 s (29.78 s decrypt + 25.67 s CRIU) |
+| 68.7 GB (64.0 GiB) | In-transit only | `--store-encrypt=false` | 21.00 s (26.2 Gbit/s) | 21.04 s | 23.61 s (CRIU 23.60 s) |
+| 68.7 GB (64.0 GiB) | Full (default) | `--store-encrypt=true` | 21.18 s (26.0 Gbit/s) | 53.97 s (+32.8 s seal) | 43.44 s (18.91 s decrypt + 24.52 s CRIU) |
 
-On-the-fly store decryption during peer send adds almost nothing at scale (26.0 vs 27.0 Gbit/s on
+On-the-fly store decryption during peer send adds almost nothing at scale (26.0 vs 26.2 Gbit/s on
 68.7 GB), and capture sealing runs after the first replica is already serving (0 ms added to the
-first pod). At-rest `unseal`/`seal` scales linearly with checkpoint size (~2.3 GB/s decrypt, ~1.3
-GB/s seal): ~2.6 s on a 6 GB restore vs ~30 s (+ 64 GiB scratch in `/run/snapshotd`) on a 68.7 GB
-restore. On 70B+ checkpoints where nodes already use LUKS/dm-crypt NVMe, set
+first pod). Parallel 4 MiB frame `unseal`/`seal` scales linearly with checkpoint size (~3.6 GB/s
+decrypt, ~2.1 GB/s seal): ~2.6 s on a 6 GB restore vs ~18.9 s (+ 64 GiB scratch in `/run/snapshotd`)
+on a 68.7 GB restore. On 70B+ checkpoints where nodes already use LUKS/dm-crypt NVMe, set
 `--store-encrypt=false` (`SNAPSHOTD_STORE_ENCRYPT=false`) to skip the decrypt/seal copies;
 `--peer-encrypt=false`, `--peer-tls-min-version=1.2`, and `--peer-tls-groups=...` are available for
 trusted fabrics or legacy proxies.
