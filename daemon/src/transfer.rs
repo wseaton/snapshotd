@@ -34,7 +34,7 @@ use nixl_sys::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::encrypt::{Place, Tag, TransferKey, WorkerDecryptor, WorkerEncryptor};
+use crate::encrypt::{self, Place, StoreKey, Tag, TransferKey, WorkerDecryptor, WorkerEncryptor};
 use crate::image::{self, Arena, Extent, HugeRegion, Store, huge_page_fraction};
 use crate::store::ensure_room;
 use crate::trace::{self, FILE_TRACKS, Trace};
@@ -331,7 +331,7 @@ pub fn send_directory(dir: &Path, to: &str, pool: Pool, trace: Option<PathBuf>) 
     let endpoint = Endpoint::new(SENDER, pool.fitted(&list_files(dir)?), true)?;
     println!(
         "TRANSFER {}",
-        send_over(stream, dir, &endpoint, None, trace)?
+        send_over(stream, dir, &endpoint, None, None, trace)?
     );
     Ok(())
 }
@@ -341,16 +341,38 @@ pub fn send_over(
     dir: &Path,
     endpoint: &Endpoint,
     key: Option<&TransferKey>,
+    store_key: Option<&StoreKey>,
     trace: Option<PathBuf>,
 ) -> Result<serde_json::Value> {
     let trace = Trace::new(trace, "sender");
-    let files = list_files(dir)?;
+    let mut files = list_files(dir)?;
     let pool = endpoint.pool;
-    let total: u64 = files.iter().map(|f| f.size).sum();
     let handles: Vec<File> = files
         .iter()
         .map(|f| File::open(dir.join(&f.path)).with_context(|| format!("open {:?}", f.path)))
         .collect::<Result<_>>()?;
+    let paths: Vec<String> = files
+        .iter()
+        .map(|f| f.path.to_string_lossy().replace('\\', "/"))
+        .collect();
+    let sealed: Vec<bool> = paths
+        .iter()
+        .zip(&handles)
+        .map(|(rel, handle)| -> Result<bool> {
+            let is_sealed = store_key.is_some() && encrypt::is_sealed_path(rel);
+            if is_sealed {
+                // Validate header now so Hello carries true plaintext lengths.
+                let _ = encrypt::sealed_plaintext_len(handle)?;
+            }
+            Ok(is_sealed)
+        })
+        .collect::<Result<_>>()?;
+    for ((f, handle), &is_sealed) in files.iter_mut().zip(&handles).zip(&sealed) {
+        if is_sealed {
+            f.size = encrypt::sealed_plaintext_len(handle)?;
+        }
+    }
+    let total: u64 = files.iter().map(|f| f.size).sum();
     let mut jobs = Vec::new();
     for (file, entry) in files.iter().enumerate() {
         let mut offset = 0;
@@ -426,7 +448,8 @@ pub fn send_over(
             .into_iter()
             .enumerate()
             .map(|(slot, (written, acked))| {
-                let (jobs, handles, stream, post_tx) = (&jobs, &handles, &stream, post_tx.clone());
+                let (jobs, handles, paths, sealed, stream, post_tx) =
+                    (&jobs, &handles, &paths, &sealed, &stream, post_tx.clone());
                 let trace = &trace;
                 let (read_ns, rdma_ns) = (&read_ns, &rdma_ns);
                 scope.spawn(move || -> Result<()> {
@@ -434,6 +457,7 @@ pub fn send_over(
                     let mut cipher = key
                         .map(|key| WorkerEncryptor::new(key, worker_id))
                         .transpose()?;
+                    let mut store_dec = store_key.map(|_| WorkerDecryptor::new()).transpose()?;
                     let mut pending_ack: Option<(u64, serde_json::Value)> = None;
                     loop {
                         let next = jobs
@@ -461,9 +485,27 @@ pub fn send_over(
                         // to this worker, allowing read + encrypt to overlap with the remote
                         // decrypt + write + ack of the previous chunk.
                         let buffer = unsafe { slots.slice_mut(slot, job.len) };
-                        handles[job.file]
-                            .read_exact_at(buffer, job.offset)
-                            .with_context(|| format!("read file {} at {}", job.file, job.offset))?;
+                        if sealed[job.file] {
+                            let sk = store_key.expect("sealed implies store_key");
+                            let dec = store_dec.as_mut().expect("sealed implies store_dec");
+                            encrypt::read_sealed_range(
+                                &handles[job.file],
+                                &paths[job.file],
+                                sk,
+                                dec,
+                                job.offset,
+                                buffer,
+                            )
+                            .with_context(|| {
+                                format!("decrypt file {} at {}", paths[job.file], job.offset)
+                            })?;
+                        } else {
+                            handles[job.file]
+                                .read_exact_at(buffer, job.offset)
+                                .with_context(|| {
+                                    format!("read file {} at {}", job.file, job.offset)
+                                })?;
+                        }
                         let tag = cipher
                             .as_mut()
                             .map(|cipher| cipher.encrypt(job.place(), buffer))

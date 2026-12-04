@@ -149,7 +149,19 @@ sequenceDiagram
   its token.
 - Chunks go over NIXL, not the proxy, encrypted with a per-transfer AES-256-GCM key using
   OpenSSL's FIPS 140-3 internal IV generation (`EVP_CTRL_AEAD_SET_IV_FIXED` +
-  `EVP_CTRL_GCM_IV_GEN`). File, offset and length are authenticated as AAD.
+  `EVP_CTRL_GCM_IV_GEN`). File, offset and length are authenticated as AAD. Set
+  `--peer-encrypt=false` (`SNAPSHOTD_PEER_ENCRYPT=false`) on both peers to disable chunk
+  encryption over trusted fabrics, or `--peer-tls-min-version=1.2` for legacy proxies.
+- Node-local checkpoints are encrypted at rest by default (`--store-encrypt=true`, AES-256-GCM with
+  FIPS 140-3 internal IV generation) using an ephemeral per-boot 256-bit key in memory, or a
+  persistent 32-byte/64-hex key from `--store-key-file` (`SNAPSHOTD_STORE_KEY_FILE`). Set
+  `--store-encrypt=false` (`SNAPSHOTD_STORE_ENCRYPT=false`) to store plaintext (for example on
+  LUKS-encrypted NVMe when restoring 70B+ checkpoints). Across two H200 ConnectX-7 nodes with
+  `/run/snapshotd` on `emptyDir: { medium: Memory }`: at 6.0 GB, in-transit only ran at 23.7 Gbit/s
+  (2.05 s pull, 2.09 s same-node restore) vs full encryption at 16.5 Gbit/s (7.98 s pull incl. seal,
+  4.68 s restore incl. 2.55 s decrypt); at 68.7 GB (64 GiB), in-transit only ran at 27.0 Gbit/s
+  (20.42 s pull, 23.89 s restore) vs full encryption at 26.0 Gbit/s (72.65 s pull incl. 51.5 s seal,
+  55.46 s restore incl. 29.78 s decrypt).
 - A node pulls or captures a revision once; pods of the same revision starting together wait on
   that pull or capture instead of duplicating work.
 - Each daemon prewarms `--transfer-lanes` (default 2) RDMA lanes at startup and auto-selects active
