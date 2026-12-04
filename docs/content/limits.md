@@ -36,7 +36,9 @@ Each gap below is the current behavior, then what is missing.
   daemon enter the pod.
 - Every daemon runs as one ServiceAccount and may pull any revision. Missing: per-node identity,
   NetworkPolicy on the proxy and NIXL ports.
-- Checkpoints are unencrypted process memory (credentials, request data) on the node's disk.
+- Checkpoints on node disk are encrypted at rest by default (`--store-encrypt=true`, AES-256-GCM
+  with an ephemeral per-boot key or `--store-key-file`), and decrypted into a pod-scoped directory
+  for the duration of `criu restore`. Set `--store-encrypt=false` to opt out.
 - Every labelled pod is tried. Missing: refusing multi-node workers, runtime LoRA and cache-aware
   routing before paying for a failed checkpoint.
 

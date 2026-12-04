@@ -25,12 +25,14 @@ checkpoints between nodes needs the `nixl` feature and NIXL installed.
 ```bash
 cargo build --release --workspace
 cargo test --workspace
-e2e/run.sh        # the daemon and shim on kind, with a stand-in for vLLM
-e2e/peers.sh      # checkpoints between nodes: three kind workers, NIXL, kube-rbac-proxy
+e2e/run.sh             # the daemon and shim on kind, with a stand-in for vLLM
+e2e/peers.sh           # checkpoints between nodes: three kind workers, NIXL, kube-rbac-proxy
+e2e/disaggregated.sh   # DisaggregatedSet prefill/decode roles and revision changes on kind
 ```
 
-[`images/snapshotd`](../images/snapshotd) builds both on Fedora with the toolchain from rustup,
-and has the kind tests' images as its `e2e` and `e2e-peers` targets.
+[`images/snapshotd`](../images/snapshotd) builds the daemon on UBI 10 (OpenSSL 3.5+) with
+`almalinux:10` for the NIXL and CRIU build stages, and has the kind tests' images as its `e2e` and
+`e2e-peers` targets.
 
 ## CUDA checkpoint
 

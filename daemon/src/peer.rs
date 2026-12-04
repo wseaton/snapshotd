@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 use tracing::{debug, info, warn};
 
+use crate::encrypt::{self, StoreKey};
 use crate::lanes::Lanes;
 use crate::metrics::{Direction, Metrics, PeerOutcome};
 use crate::node::environment::Environment;
@@ -26,7 +27,7 @@ use crate::node::manifest::{ImageId, Manifest};
 use crate::store::{Classes, RevisionKey, RevisionStore, directory_bytes};
 use crate::topology::{Candidate, Place, nearest_first};
 use crate::transfer::{self, Endpoint, Pool};
-use crate::tunnel::{self, Holder, Identity, Refusal, Status, Tunnel, Work};
+use crate::tunnel::{self, Holder, Identity, Refusal, Status, TlsMinVersion, Tunnel, Work};
 
 const BUSY_RETRY: Duration = Duration::from_secs(2);
 
@@ -53,6 +54,29 @@ pub struct Args {
     /// The authority that signs the certificate of the peers' proxies.
     #[arg(long, env = "SNAPSHOTD_PEER_CA_FILE")]
     peer_ca_file: Option<PathBuf>,
+    /// Minimum TLS protocol version for peer control connections (`1.3` or `1.2`).
+    #[arg(
+        long,
+        env = "SNAPSHOTD_PEER_TLS_MIN_VERSION",
+        value_enum,
+        default_value_t = TlsMinVersion::Tls13
+    )]
+    peer_tls_min_version: TlsMinVersion,
+    /// OpenSSL TLS 1.3 key-exchange groups for peer connections (colon-separated).
+    /// Defaults to FIPS-approved ML-KEM hybrids when OpenSSL FIPS mode is enabled,
+    /// or adds X25519MLKEM768 otherwise.
+    #[arg(long, env = "SNAPSHOTD_PEER_TLS_GROUPS")]
+    peer_tls_groups: Option<String>,
+    /// Encrypt checkpoint chunks in transit over NIXL/UCX with per-transfer
+    /// AES-256-GCM. Set `--peer-encrypt=false` on both peers to send chunks in
+    /// plaintext (control plane still uses TLS).
+    #[arg(
+        long,
+        env = "SNAPSHOTD_PEER_ENCRYPT",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    peer_encrypt: bool,
     /// Seconds a peer may take to accept a connection.
     #[arg(long, env = "SNAPSHOTD_PEER_CONNECT_TIMEOUT_S", default_value_t = 3)]
     peer_connect_timeout_s: u64,
@@ -123,10 +147,12 @@ pub struct Peers {
     name: String,
     own_ip: IpAddr,
     identity: Identity,
+    encrypt_transfers: bool,
     busy_timeout: Duration,
     place: Place,
     classes: Classes,
     environment: Environment,
+    store_key: Option<Arc<StoreKey>>,
     metrics: Arc<Metrics>,
     /// One lane for each transfer this daemon can take part in at once,
     /// sending or receiving, each with its share of the registered pool.
@@ -141,6 +167,7 @@ impl Peers {
         args: &Args,
         classes: Classes,
         environment: Environment,
+        store_key: Option<Arc<StoreKey>>,
         metrics: Arc<Metrics>,
     ) -> Result<Option<Arc<Self>>> {
         let (Some(name), Some(own_ip), Some(ca_file)) =
@@ -170,13 +197,18 @@ impl Peers {
                 token_file: args.peer_token_file.clone(),
                 ca_file: ca_file.clone(),
                 server_name: tunnel::host(name)?.to_string(),
+                min_tls_version: args.peer_tls_min_version,
+                tls_groups: args.peer_tls_groups.clone(),
+                encrypt_transfer: args.peer_encrypt,
                 connect_timeout: Duration::from_secs(args.peer_connect_timeout_s),
                 answer_timeout: Duration::from_secs(args.peer_answer_timeout_s),
             },
+            encrypt_transfers: args.peer_encrypt,
             busy_timeout: Duration::from_secs(args.peer_busy_timeout_s),
             place,
             classes,
             environment,
+            store_key,
             metrics,
             transfers: Lanes::start_warm(lanes, move |lane| {
                 let started = std::time::Instant::now();
@@ -226,21 +258,29 @@ impl Holder for Peers {
         }
     }
 
+    fn encrypt_transfers(&self) -> bool {
+        self.encrypt_transfers
+    }
+
     fn admit(&self, revision: &RevisionKey) -> Result<Work, Refusal> {
         let image = self.classes.image_of(revision).ok_or_else(|| {
             self.metrics
                 .peer_transfer(Direction::Send, PeerOutcome::NoImage, 0);
             Refusal::NoImage
         })?;
+        let sealed = Manifest::load(&image)
+            .ok()
+            .is_some_and(|manifest| manifest.encryption_key_id.is_some());
         let turn = Arc::clone(&self.turns).try_acquire_owned().map_err(|_| {
             self.metrics
                 .peer_transfer(Direction::Send, PeerOutcome::Busy, 0);
             Refusal::Busy
         })?;
-        let (revision, transfers, metrics) = (
+        let (revision, transfers, metrics, store_key) = (
             revision.clone(),
             self.transfers.clone(),
             Arc::clone(&self.metrics),
+            if sealed { self.store_key.clone() } else { None },
         );
         Ok(Box::new(move |tunnel: Tunnel| {
             let _turn = turn;
@@ -249,7 +289,15 @@ impl Holder for Peers {
             let sent = image.clone();
             let outcome = transfers.run(move |endpoint| {
                 let Tunnel { socket, key } = tunnel;
-                transfer::send_over(socket, &sent, endpoint, Some(&key), None).map(drop)
+                transfer::send_over(
+                    socket,
+                    &sent,
+                    endpoint,
+                    key.as_ref(),
+                    store_key.as_deref(),
+                    None,
+                )
+                .map(drop)
             });
             if let Err(error) = outcome {
                 metrics.peer_transfer(Direction::Send, PeerOutcome::Failed, 0);
@@ -357,9 +405,15 @@ impl Peers {
                         transfers.run(move |endpoint| {
                             let Tunnel { socket, key } = tunnel;
                             let endpoint = Some(endpoint);
-                            let key = Some(&key);
                             transfer::receive_over(
-                                socket, &staging, true, false, None, endpoint, key, None,
+                                socket,
+                                &staging,
+                                true,
+                                false,
+                                None,
+                                endpoint,
+                                key.as_ref(),
+                                None,
                             )
                             .map(drop)
                         })
@@ -372,25 +426,56 @@ impl Peers {
                         "asking a peer that has it"
                     );
                     match tunnel::ask(peer, &self.identity, revision, receive).await {
-                        Ok(Ok(())) => match store.publish_pulled(&self.environment, condemned)? {
-                            None => {
-                                let bytes = directory_bytes(&store.image_dir());
-                                self.metrics.peer_transfer(
-                                    Direction::Receive,
-                                    PeerOutcome::Ok,
-                                    bytes,
-                                );
-                                return Ok(Some(peer));
-                            }
-                            Some(reason) => {
+                        Ok(Ok(())) => {
+                            let staging = store.staging_dir().to_path_buf();
+                            let store_key = self.store_key.clone();
+                            let prepared = tokio::task::spawn_blocking(move || -> Result<()> {
+                                let mut manifest = Manifest::load(&staging)?;
+                                match store_key {
+                                    Some(key) => {
+                                        encrypt::seal_dir(&staging, &key)?;
+                                        manifest.encryption_key_id = Some(key.key_id().to_string());
+                                        manifest.save(&staging)?;
+                                    }
+                                    None if manifest.encryption_key_id.is_some() => {
+                                        manifest.encryption_key_id = None;
+                                        manifest.save(&staging)?;
+                                    }
+                                    None => {}
+                                }
+                                Ok(())
+                            })
+                            .await
+                            .context("prepare pulled checkpoint panicked")?;
+                            if let Err(error) = prepared {
                                 self.metrics.peer_transfer(
                                     Direction::Receive,
                                     PeerOutcome::Failed,
                                     0,
                                 );
-                                warn!(%peer, reason, "dropped the checkpoint pulled from a peer")
+                                warn!(%peer, error = %format_args!("{error:#}"), "could not seal pulled checkpoint");
+                                continue;
                             }
-                        },
+                            match store.publish_pulled(&self.environment, condemned)? {
+                                None => {
+                                    let bytes = directory_bytes(&store.image_dir());
+                                    self.metrics.peer_transfer(
+                                        Direction::Receive,
+                                        PeerOutcome::Ok,
+                                        bytes,
+                                    );
+                                    return Ok(Some(peer));
+                                }
+                                Some(reason) => {
+                                    self.metrics.peer_transfer(
+                                        Direction::Receive,
+                                        PeerOutcome::Failed,
+                                        0,
+                                    );
+                                    warn!(%peer, reason, "dropped the checkpoint pulled from a peer")
+                                }
+                            }
+                        }
                         Ok(Err(Refusal::Busy)) => {
                             self.metrics
                                 .peer_transfer(Direction::Receive, PeerOutcome::Busy, 0);

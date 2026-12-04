@@ -89,9 +89,12 @@ Without 0004, shared memory restores only onto GPUs with the same device minors
 ## Image transfer
 
 [`daemon/src/transfer.rs`](https://github.com/wseaton/snapshotd/blob/main/daemon/src/transfer.rs),
-`--features nixl`. Each side maps one 2 MiB-aligned `MADV_HUGEPAGE` region, registers it with NIXL
-once (~0.1 s for 4 GiB) and cuts it into slots. A slot is filled by the sender, written into the
-receiver's slot over RDMA, persisted, acknowledged and reused.
+`--features nixl`. Each side maps a registered buffer pool with NIXL and cuts it into slots. Bench
+transfers use a 2 MiB-aligned `MADV_HUGEPAGE` pool (~0.1 s to register 4 GiB); daemon peer lanes
+prewarm their pools at startup with small pages (avoiding kernel THP compaction stalls on busy GPU
+nodes) and auto-select active InfiniBand HCA ports in `UCX_NET_DEVICES` when unset. On the sender,
+disk read and AES-256-GCM encryption (with FIPS 140-3 internal IV generation via OpenSSL) overlap
+with the remote RDMA write, persist and ack of the previous chunk.
 
 - `transfer send` reads files from disk.
 - `transfer stream` takes `criu dump --stream`'s pipes directly; a slow receiver backs up into
