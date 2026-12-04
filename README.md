@@ -130,6 +130,39 @@ the checkpoint to the target node's RAM during the dump:
 Setup and every other number: [benchmarks](https://wseaton.github.io/snapshotd/benchmarks/) and
 [validated configurations](https://wseaton.github.io/snapshotd/validated/).
 
+## Security, encryption and overhead
+
+Checkpoints contain live process memory (credentials, tokens, heap/stack state — tampering with a
+checkpoint means code execution in restored pods). Both transit and node-local storage are encrypted
+and authenticated by default using system OpenSSL on UBI 10 (OpenSSL 3.5+, FIPS 140-3 compatible),
+and both are opt-out:
+
+- **In transit (`--peer-encrypt=true`, default):** Control plane and per-transfer 256-bit key
+  exchange run over **TLS 1.3** (`TLS_AES_256_GCM_SHA384`) preferring FIPS-approved ML-KEM hybrid
+  key exchange (`SecP384r1MLKEM1024:SecP256r1MLKEM768`, plus `X25519MLKEM768` when OpenSSL FIPS
+  mode is off), with ECDSA P-384 peer certificates and `kube-rbac-proxy` ServiceAccount RBAC. NIXL
+  RDMA chunks are encrypted with FIPS 140-3 internal-IV **AES-256-GCM**. Protects against passive
+  sniffing ("harvest now, decrypt later") and active tampering on unencrypted IB/RoCE fabrics.
+- **At rest (`--store-encrypt=true`, default):** Sensitive files (`img/*`, `shm/*`, `server.log`)
+  are sealed in 4 MiB AES-256-GCM frames with an ephemeral per-boot 256-bit key in memory (instant
+  cryptographic erasure on reboot/restart), or a persistent key from `--store-key-file`. Protects
+  against disk/PVC snapshot leakage and offline/shared-storage tampering (does not defend against
+  live root on the same node, which can already read the running vLLM process).
+
+Measured overhead on a 6.0 GB (5.6 GiB) checkpoint between two H200 ConnectX-7 nodes (InfiniBand
+RDMA, `/run/snapshotd` backed by `emptyDir: { medium: Memory }`):
+
+| Mode | Flags | IB wire transfer | Peer pull total | Same-node restore |
+| --- | --- | --- | --- | --- |
+| In-transit only | `--store-encrypt=false` | 2.02 s (23.7 Gbit/s) | 2.05 s | 2.09 s (CRIU 2.08 s) |
+| Full (default) | `--store-encrypt=true` | 2.91 s (16.5 Gbit/s) | 7.98 s (+5.05 s seal) | 4.68 s (2.55 s decrypt + 2.13 s CRIU) |
+
+Capture sealing runs after the first replica is already serving (0 ms added to the first pod). On
+70B+ checkpoints (70–100 GB) where nodes already use LUKS/dm-crypt NVMe, set `--store-encrypt=false`
+(`SNAPSHOTD_STORE_ENCRYPT=false`) to avoid the decrypt copy on restore; `--peer-encrypt=false`,
+`--peer-tls-min-version=1.2`, and `--peer-tls-groups=...` are available for trusted fabrics or
+legacy proxies.
+
 ## Repository layout
 
 | Path | What it is |
