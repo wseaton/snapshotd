@@ -24,7 +24,7 @@ use crate::lanes::Lanes;
 use crate::metrics::{Direction, Metrics, PeerOutcome};
 use crate::node::environment::Environment;
 use crate::node::manifest::{ImageId, Manifest};
-use crate::store::{Classes, RevisionKey, RevisionStore, directory_bytes};
+use crate::store::{Class, Classes, RevisionKey, RevisionStore, directory_bytes};
 use crate::topology::{Candidate, Place, nearest_first};
 use crate::transfer::{self, Endpoint, Pool};
 use crate::tunnel::{self, Holder, Identity, Refusal, Status, TlsMinVersion, Tunnel, Work};
@@ -380,6 +380,8 @@ impl Peers {
     /// than those in `condemned`.
     pub async fn pull(
         self: &Arc<Self>,
+        class_name: &str,
+        class: &Class,
         revision: &RevisionKey,
         store: &RevisionStore,
         condemned: &BTreeSet<ImageId>,
@@ -455,6 +457,67 @@ impl Peers {
                                 );
                                 warn!(%peer, error = %format_args!("{error:#}"), "could not seal pulled checkpoint");
                                 continue;
+                            }
+                            match class.check_publish(revision) {
+                                Ok((Ok(()), evicted)) => {
+                                    for eviction in &evicted {
+                                        info!(
+                                            class = class_name,
+                                            revision = %eviction.revision,
+                                            reason = ?eviction.reason,
+                                            bytes = eviction.bytes,
+                                            "evicted a least-recently-used revision for pulled checkpoint"
+                                        );
+                                        self.metrics.evicted(
+                                            class_name,
+                                            eviction.reason,
+                                            1,
+                                            eviction.bytes,
+                                        );
+                                    }
+                                }
+                                Ok((Err(error), evicted)) => {
+                                    for eviction in &evicted {
+                                        self.metrics.evicted(
+                                            class_name,
+                                            eviction.reason,
+                                            1,
+                                            eviction.bytes,
+                                        );
+                                    }
+                                    self.metrics.quota_refused(class_name, revision.namespace());
+                                    self.metrics.peer_transfer(
+                                        Direction::Receive,
+                                        PeerOutcome::Failed,
+                                        0,
+                                    );
+                                    warn!(
+                                        %peer,
+                                        class = class_name,
+                                        %revision,
+                                        error = %format_args!("{error:#}"),
+                                        "dropped pulled checkpoint: exceeds store quota"
+                                    );
+                                    store.clear_staging()?;
+                                    return Ok(None);
+                                }
+                                Err(error) => {
+                                    self.metrics.quota_refused(class_name, revision.namespace());
+                                    self.metrics.peer_transfer(
+                                        Direction::Receive,
+                                        PeerOutcome::Failed,
+                                        0,
+                                    );
+                                    warn!(
+                                        %peer,
+                                        class = class_name,
+                                        %revision,
+                                        error = %format_args!("{error:#}"),
+                                        "could not verify store quota for pulled checkpoint"
+                                    );
+                                    store.clear_staging()?;
+                                    return Ok(None);
+                                }
                             }
                             match store.publish_pulled(&self.environment, condemned)? {
                                 None => {

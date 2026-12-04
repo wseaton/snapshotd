@@ -17,11 +17,11 @@ use crate::node::criu;
 use crate::node::environment::Environment;
 use crate::node::layout::{CUINTERPOSE, IMAGE, TOOLS, WORK};
 use crate::node::manifest::{ImageId, Manifest};
-use crate::node::process::{self, HostPid, PodPid, blocking, copy_tree};
+use crate::node::process::{self, HostPid, PodPid, blocking, copy_tree, copy_tree_bounded};
 use crate::node::report::{self, gib, plain, seconds};
 use crate::node::shim::ShimClient;
 use crate::node::step::{self, Step};
-use crate::store::{RESTORE_LOG_TAIL, directory_bytes};
+use crate::store::{Class, RESTORE_LOG_TAIL, RevisionKey, directory_bytes};
 use crate::vllm::{Control, Endpoint, PauseMode};
 use snapshotd_shim::SERVER_LOG;
 
@@ -179,12 +179,15 @@ impl Pod {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn checkpoint(
         &self,
         mut control: Control,
         shim: &mut ShimClient,
         root: PodPid,
         image: &Path,
+        class: &Class,
+        revision: &RevisionKey,
         environment: &Environment,
         metrics: &Metrics,
     ) -> Result<()> {
@@ -246,7 +249,8 @@ impl Pod {
         })
         .await?;
         step::run_observed(Step::CopySharedMemoryOut, metrics, async {
-            copy_tree(&self.init.root("/dev/shm"), &image.join("shm")).await?;
+            let budget = class.available_budget(revision)?;
+            copy_tree_bounded(&self.init.root("/dev/shm"), &image.join("shm"), budget).await?;
             fs::copy(self.init.root(SERVER_LOG), image.join("server.log"))
                 .context("copy the server's log")?;
             fs::copy(&log, image.join("dump.log")).context("copy CRIU's log")?;

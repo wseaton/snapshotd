@@ -179,6 +179,22 @@ impl fmt::Display for RevisionKey {
     }
 }
 
+/// Why a revision was evicted by LRU to reclaim space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EvictionReason {
+    NamespaceQuota,
+    StoreQuota,
+    LowSpace,
+}
+
+/// One revision evicted by LRU, and the bytes it freed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Eviction {
+    pub revision: RevisionKey,
+    pub bytes: u64,
+    pub reason: EvictionReason,
+}
+
 /// Storage class configuration (directory, space limits, and retention).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,28 +203,236 @@ pub struct Class {
     /// GiB the directory must have free before a checkpoint is taken.
     #[serde(default)]
     pub min_free_gib: u64,
-    /// GiB one namespace may hold here before its checkpoints stop being taken.
+    /// Total GiB the store class may hold across all namespaces (`0` or `None` for unlimited).
+    #[serde(default)]
+    pub store_limit_gib: Option<u64>,
+    /// GiB one namespace may hold here before its checkpoints are evicted or refused (`0` or `None` for unlimited).
     #[serde(default)]
     pub namespace_limit_gib: Option<u64>,
-    /// Hours a revision is kept after a pod of it last started.
+    /// Hours a revision is kept after a pod of it last started (`0` or `None` for unlimited).
     #[serde(default)]
     pub retain_hours: Option<u64>,
 }
 
+fn active_limit_bytes(gib: Option<u64>) -> Option<u64> {
+    gib.filter(|&v| v > 0).map(|v| v.saturating_shl(30))
+}
+
+fn has_active_staging(revision_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(revision_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("incoming-"))
+    })
+}
+
+fn remove_revision_dir(dir: &Path) -> Result<u64> {
+    let bytes = directory_bytes(dir);
+    fs::remove_dir_all(dir).with_context(|| format!("remove {}", dir.display()))?;
+    for emptied in dir.ancestors().skip(1).take(2) {
+        let _ = fs::remove_dir(emptied);
+    }
+    Ok(bytes)
+}
+
 impl Class {
+    /// Effective store limit in bytes, or `None` when unlimited.
+    pub fn store_limit_bytes(&self) -> Option<u64> {
+        active_limit_bytes(self.store_limit_gib)
+    }
+
+    /// Effective per-namespace limit in bytes, or `None` when unlimited.
+    pub fn namespace_limit_bytes(&self) -> Option<u64> {
+        active_limit_bytes(self.namespace_limit_gib)
+    }
+
     /// Whether a checkpoint of `revision` may be taken now.
     pub fn room(&self, revision: &RevisionKey) -> Result<()> {
-        ensure_room(&self.dir, self.min_free_gib << 30)?;
-        if let Some(limit) = self.namespace_limit_gib {
+        ensure_room(&self.dir, self.min_free_gib.saturating_shl(30))?;
+        if let Some(limit) = self.store_limit_bytes() {
+            let held = directory_bytes(&self.dir);
+            ensure!(
+                held < limit,
+                "store {} holds {held} bytes and may hold {} GiB",
+                self.dir.display(),
+                self.store_limit_gib.unwrap_or(0)
+            );
+        }
+        if let Some(limit) = self.namespace_limit_bytes() {
             let held = directory_bytes(&self.dir.join(&revision.namespace));
             ensure!(
-                held < limit << 30,
-                "namespace {} holds {held} bytes in {} and may hold {limit} GiB",
+                held < limit,
+                "namespace {} holds {held} bytes in {} and may hold {} GiB",
                 revision.namespace,
-                self.dir.display()
+                self.dir.display(),
+                self.namespace_limit_gib.unwrap_or(0)
             );
         }
         Ok(())
+    }
+
+    /// Check room for a new checkpoint of `revision`, evicting LRU revisions if needed.
+    pub fn make_room(&self, revision: &RevisionKey) -> Result<(Result<()>, Vec<Eviction>)> {
+        if self.room(revision).is_ok() {
+            return Ok((Ok(()), Vec::new()));
+        }
+        let evicted = self.evict_lru(Some(revision))?;
+        Ok((self.room(revision), evicted))
+    }
+
+    /// Check whether an already-staged checkpoint of `revision` fits within the
+    /// class's limits, evicting other LRU revisions if needed.
+    pub fn check_publish(&self, revision: &RevisionKey) -> Result<(Result<()>, Vec<Eviction>)> {
+        let within_limits = || -> Result<()> {
+            ensure_room(&self.dir, self.min_free_gib.saturating_shl(30))?;
+            if let Some(limit) = self.store_limit_bytes() {
+                let held = directory_bytes(&self.dir);
+                ensure!(
+                    held <= limit,
+                    "store {} holds {held} bytes after staging and may hold {} GiB",
+                    self.dir.display(),
+                    self.store_limit_gib.unwrap_or(0)
+                );
+            }
+            if let Some(limit) = self.namespace_limit_bytes() {
+                let held = directory_bytes(&self.dir.join(&revision.namespace));
+                ensure!(
+                    held <= limit,
+                    "namespace {} holds {held} bytes in {} after staging and may hold {} GiB",
+                    revision.namespace,
+                    self.dir.display(),
+                    self.namespace_limit_gib.unwrap_or(0)
+                );
+            }
+            Ok(())
+        };
+        if within_limits().is_ok() {
+            return Ok((Ok(()), Vec::new()));
+        }
+        let evicted = self.evict_lru(Some(revision))?;
+        Ok((within_limits(), evicted))
+    }
+
+    /// Maximum additional bytes that may be written for `revision` right now
+    /// without violating `min_free_gib`, `store_limit_gib`, or `namespace_limit_gib`.
+    pub fn available_budget(&self, revision: &RevisionKey) -> Result<u64> {
+        let mut budget =
+            free_bytes(&self.dir)?.saturating_sub(self.min_free_gib.saturating_shl(30));
+        if let Some(limit) = self.store_limit_bytes() {
+            let held = directory_bytes(&self.dir);
+            budget = budget.min(limit.saturating_sub(held));
+        }
+        if let Some(limit) = self.namespace_limit_bytes() {
+            let held = directory_bytes(&self.dir.join(&revision.namespace));
+            budget = budget.min(limit.saturating_sub(held));
+        }
+        Ok(budget)
+    }
+
+    /// Evict least-recently-used revisions until namespace quota, store quota,
+    /// and minimum free space are satisfied (or no evictable revisions remain).
+    /// Revisions with active `incoming-*` staging directories and `protect` are skipped.
+    pub fn evict_lru(&self, protect: Option<&RevisionKey>) -> Result<Vec<Eviction>> {
+        let mut candidates: Vec<(SystemTime, RevisionKey, PathBuf, u64)> = Vec::new();
+        for (revision, dir) in revisions(&self.dir) {
+            if protect.is_some_and(|p| p == &revision) || has_active_staging(&dir) {
+                continue;
+            }
+            let used = last_used(&dir).unwrap_or(SystemTime::UNIX_EPOCH);
+            let bytes = directory_bytes(&dir);
+            candidates.push((used, revision, dir, bytes));
+        }
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.to_string().cmp(&b.1.to_string()))
+        });
+
+        let mut evicted = Vec::new();
+        let mut alive = vec![true; candidates.len()];
+
+        // 1. Per-namespace quota eviction.
+        if let Some(ns_limit) = self.namespace_limit_bytes() {
+            let mut ns_held: BTreeMap<String, u64> = BTreeMap::new();
+            for (revision, dir) in revisions(&self.dir) {
+                *ns_held.entry(revision.namespace).or_default() += directory_bytes(&dir);
+            }
+            for (idx, (_, revision, dir, _)) in candidates.iter().enumerate() {
+                let ns = &revision.namespace;
+                let strict = protect.is_some_and(|p| p.namespace() == ns);
+                let held = ns_held.get(ns).copied().unwrap_or(0);
+                let over = if strict {
+                    held >= ns_limit
+                } else {
+                    held > ns_limit
+                };
+                if !over {
+                    continue;
+                }
+                let freed = remove_revision_dir(dir)?;
+                alive[idx] = false;
+                if let Some(entry) = ns_held.get_mut(ns) {
+                    *entry = entry.saturating_sub(freed);
+                }
+                evicted.push(Eviction {
+                    revision: revision.clone(),
+                    bytes: freed,
+                    reason: EvictionReason::NamespaceQuota,
+                });
+            }
+        }
+
+        // 2. Store-wide quota eviction.
+        if let Some(store_limit) = self.store_limit_bytes() {
+            let mut total = directory_bytes(&self.dir);
+            let strict = protect.is_some();
+            for (idx, (_, revision, dir, _)) in candidates.iter().enumerate() {
+                if !alive[idx] {
+                    continue;
+                }
+                let over = if strict {
+                    total >= store_limit
+                } else {
+                    total > store_limit
+                };
+                if !over {
+                    break;
+                }
+                let freed = remove_revision_dir(dir)?;
+                alive[idx] = false;
+                total = total.saturating_sub(freed);
+                evicted.push(Eviction {
+                    revision: revision.clone(),
+                    bytes: freed,
+                    reason: EvictionReason::StoreQuota,
+                });
+            }
+        }
+
+        // 3. Low filesystem free-space eviction.
+        let min_free = self.min_free_gib.saturating_shl(30);
+        if min_free > 0 {
+            for (idx, (_, revision, dir, _)) in candidates.iter().enumerate() {
+                if !alive[idx] {
+                    continue;
+                }
+                if free_bytes(&self.dir)? >= min_free {
+                    break;
+                }
+                let freed = remove_revision_dir(dir)?;
+                alive[idx] = false;
+                evicted.push(Eviction {
+                    revision: revision.clone(),
+                    bytes: freed,
+                    reason: EvictionReason::LowSpace,
+                });
+            }
+        }
+
+        Ok(evicted)
     }
 
     pub fn usage(&self) -> Vec<Usage> {
@@ -236,20 +460,19 @@ impl Class {
 
     /// Returns the revisions it removed and the bytes each held.
     pub fn sweep(&self, now: SystemTime) -> Result<Vec<(RevisionKey, u64)>> {
-        let Some(hours) = self.retain_hours else {
+        let Some(hours) = self.retain_hours.filter(|&h| h > 0) else {
             return Ok(Vec::new());
         };
         let kept = Duration::from_secs(hours.saturating_mul(3600));
         let mut removed = Vec::new();
         for (revision, dir) in revisions(&self.dir) {
+            if has_active_staging(&dir) {
+                continue;
+            }
             if now.duration_since(last_used(&dir)?).unwrap_or_default() <= kept {
                 continue;
             }
-            let bytes = directory_bytes(&dir);
-            fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
-            for emptied in dir.ancestors().skip(1).take(2) {
-                let _ = fs::remove_dir(emptied);
-            }
+            let bytes = remove_revision_dir(&dir)?;
             removed.push((revision, bytes));
         }
         Ok(removed)
@@ -785,9 +1008,9 @@ mod tests {
     use crate::node::manifest::{ImageId, Manifest};
     use crate::node::step::Step;
     use crate::store::{
-        Attempt, Class, Classes, CondemnAfter, Outcome, RESTORE_LOG_TAIL, RevisionKey,
-        RevisionStore, USED, Usage, Workload, directory_bytes, ensure_room, failing_pods,
-        revisions,
+        Attempt, Class, Classes, CondemnAfter, EvictionReason, Outcome, RESTORE_LOG_TAIL,
+        RevisionKey, RevisionStore, USED, Usage, Workload, directory_bytes, ensure_room,
+        failing_pods, revisions,
     };
 
     fn scratch(name: &str) -> PathBuf {
@@ -801,6 +1024,7 @@ mod tests {
         Class {
             dir: dir.to_path_buf(),
             min_free_gib: 0,
+            store_limit_gib: None,
             namespace_limit_gib: None,
             retain_hours: None,
         }
@@ -847,6 +1071,7 @@ mod tests {
             &Class {
                 dir: shared.clone(),
                 min_free_gib: 0,
+                store_limit_gib: None,
                 namespace_limit_gib: Some(500),
                 retain_hours: Some(24),
             }
@@ -925,6 +1150,132 @@ mod tests {
             ..class(&dir)
         };
         assert!(cramped.room(&revision("batch/glm/bbb")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lru_eviction_reclaims_oldest_revisions_for_namespace_and_store_quotas() {
+        let dir = scratch("lru-evict");
+        let limited = Class {
+            namespace_limit_gib: Some(1),
+            store_limit_gib: Some(2),
+            ..class(&dir)
+        };
+        let oldest = held(&dir, "serving/qwen/aaa", 16, 10);
+        File::create(oldest.join("image/pages-2.img"))
+            .unwrap()
+            .set_len(600 << 20)
+            .unwrap();
+        let newer = held(&dir, "serving/qwen/bbb", 16, 2);
+        File::create(newer.join("image/pages-2.img"))
+            .unwrap()
+            .set_len(600 << 20)
+            .unwrap();
+
+        // Namespace "serving" holds ~1.2 GiB > 1 GiB limit. Making room for a new
+        // revision in "serving" evicts the oldest revision ("aaa") and keeps "bbb".
+        let (room, evicted) = limited.make_room(&revision("serving/qwen/ccc")).unwrap();
+        assert!(room.is_ok(), "{room:?}");
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].revision, revision("serving/qwen/aaa"));
+        assert_eq!(evicted[0].reason, EvictionReason::NamespaceQuota);
+        assert!(!oldest.exists() && newer.join("image").is_dir());
+
+        // Now add another namespace so store total exceeds 2 GiB; store-wide LRU
+        // evicts the oldest across all namespaces ("serving/qwen/bbb").
+        let other = held(&dir, "batch/glm/ddd", 16, 1);
+        File::create(other.join("image/pages-2.img"))
+            .unwrap()
+            .set_len(1600 << 20)
+            .unwrap();
+        let (room, evicted) = limited.make_room(&revision("team2/llama/eee")).unwrap();
+        assert!(room.is_ok(), "{room:?}");
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].revision, revision("serving/qwen/bbb"));
+        assert_eq!(evicted[0].reason, EvictionReason::StoreQuota);
+        assert!(!newer.exists() && other.join("image").is_dir());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn active_staging_is_never_evicted_by_lru_or_sweep() {
+        let dir = scratch("active-staging");
+        let limited = Class {
+            namespace_limit_gib: Some(1),
+            retain_hours: Some(1),
+            ..class(&dir)
+        };
+        let active = held(&dir, "serving/qwen/aaa", 16, 48);
+        File::create(active.join("image/pages-2.img"))
+            .unwrap()
+            .set_len(1 << 30)
+            .unwrap();
+        fs::create_dir_all(active.join("incoming-pod-1")).unwrap();
+
+        assert!(limited.sweep(SystemTime::now()).unwrap().is_empty());
+        let (room, evicted) = limited.make_room(&revision("serving/qwen/bbb")).unwrap();
+        assert!(evicted.is_empty());
+        assert!(room.is_err());
+        assert!(active.join("image").is_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn check_publish_evicts_older_revisions_and_refuses_single_oversized_image() {
+        let dir = scratch("check-publish");
+        let limited = Class {
+            namespace_limit_gib: Some(1),
+            ..class(&dir)
+        };
+        let old = held(&dir, "serving/qwen/aaa", 16, 5);
+        File::create(old.join("image/pages-2.img"))
+            .unwrap()
+            .set_len(700 << 20)
+            .unwrap();
+
+        let incoming_rev = revision("serving/qwen/bbb");
+        let opened = RevisionStore::open(&dir, &incoming_rev, "pod1").unwrap();
+        fs::create_dir_all(opened.staging_dir()).unwrap();
+        File::create(opened.staging_dir().join("pages-1.img"))
+            .unwrap()
+            .set_len(500 << 20)
+            .unwrap();
+
+        // 700 MiB + 500 MiB > 1 GiB -> evicts old (700 MiB), then staged 500 MiB fits.
+        let (ok, evicted) = limited.check_publish(&incoming_rev).unwrap();
+        assert!(ok.is_ok(), "{ok:?}");
+        assert_eq!(evicted.len(), 1);
+        assert!(!old.exists());
+
+        // Single staged image > 1 GiB cannot fit even with nothing else in the namespace.
+        File::create(opened.staging_dir().join("pages-2.img"))
+            .unwrap()
+            .set_len(700 << 20)
+            .unwrap();
+        let (ok, evicted) = limited.check_publish(&incoming_rev).unwrap();
+        assert!(ok.is_err());
+        assert!(evicted.is_empty());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn zero_limits_and_retention_are_treated_as_unlimited() {
+        let dir = scratch("zero-unlimited");
+        let unlimited = Class {
+            store_limit_gib: Some(0),
+            namespace_limit_gib: Some(0),
+            retain_hours: Some(0),
+            ..class(&dir)
+        };
+        let old = held(&dir, "serving/qwen/aaa", 16, 1000);
+        assert_eq!(unlimited.store_limit_bytes(), None);
+        assert_eq!(unlimited.namespace_limit_bytes(), None);
+        assert!(unlimited.sweep(SystemTime::now()).unwrap().is_empty());
+        assert!(unlimited.evict_lru(None).unwrap().is_empty());
+        assert!(unlimited.room(&revision("serving/qwen/bbb")).is_ok());
+        assert!(old.join("image").is_dir());
         fs::remove_dir_all(dir).unwrap();
     }
 

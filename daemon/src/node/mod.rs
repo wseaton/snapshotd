@@ -52,7 +52,9 @@ use crate::peer::{self, Peers};
 use crate::podresources;
 #[cfg(feature = "nixl")]
 use crate::store::directory_bytes;
-use crate::store::{Class, Classes, CondemnAfter, RevisionKey, RevisionStore, Workload};
+use crate::store::{
+    Class, Classes, CondemnAfter, DEFAULT_CLASS, Eviction, RevisionKey, RevisionStore, Workload,
+};
 use crate::timeslice;
 use crate::vllm::{Control, Endpoint, Lifecycle, Transport};
 
@@ -111,16 +113,21 @@ pub struct Args {
     /// Free space the store must have before a checkpoint is taken.
     #[arg(long, env = "SNAPSHOTD_MIN_FREE_GIB", default_value_t = 256)]
     min_free_gib: u64,
-    /// GiB one namespace may hold in the store before its checkpoints stop
-    /// being taken.
-    #[arg(long, env = "SNAPSHOTD_NAMESPACE_LIMIT_GIB")]
-    namespace_limit_gib: Option<u64>,
-    /// Hours the store keeps a revision after a pod of it last started.
-    #[arg(long, env = "SNAPSHOTD_RETAIN_HOURS")]
-    retain_hours: Option<u64>,
+    /// Total GiB the default store class may hold across all namespaces (`0`
+    /// for unlimited, bounded only by `--min-free-gib`).
+    #[arg(long, env = "SNAPSHOTD_STORE_LIMIT_GIB", default_value_t = 0)]
+    store_limit_gib: u64,
+    /// GiB one namespace may hold in the store before LRU eviction runs or new
+    /// checkpoints are refused (`0` for unlimited).
+    #[arg(long, env = "SNAPSHOTD_NAMESPACE_LIMIT_GIB", default_value_t = 512)]
+    namespace_limit_gib: u64,
+    /// Hours the store keeps a revision after a pod of it last started (`0`
+    /// for unlimited).
+    #[arg(long, env = "SNAPSHOTD_RETAIN_HOURS", default_value_t = 168)]
+    retain_hours: u64,
     /// JSON file of more store classes: an object of name to `dir` and,
-    /// optionally, `min_free_gib`, `namespace_limit_gib` and `retain_hours`.
-    /// The options above describe the class `default`.
+    /// optionally, `min_free_gib`, `store_limit_gib`, `namespace_limit_gib`
+    /// and `retain_hours`. The options above describe the class `default`.
     #[arg(long, env = "SNAPSHOTD_CLASSES_FILE")]
     classes_file: Option<PathBuf>,
     /// Pod annotation that names the store class a pod's checkpoints go to.
@@ -518,16 +525,65 @@ fn configured(label: &str) -> Option<&str> {
     (!label.is_empty()).then_some(label)
 }
 
+fn record_evictions(metrics: &Metrics, class_name: &str, evicted: &[Eviction]) {
+    for eviction in evicted {
+        info!(
+            class = class_name,
+            revision = %eviction.revision,
+            reason = ?eviction.reason,
+            gib = %report::gib(eviction.bytes),
+            "evicted a least-recently-used revision to enforce store limits"
+        );
+        metrics.evicted(class_name, eviction.reason, 1, eviction.bytes);
+    }
+}
+
+fn ensure_room_with_eviction(
+    metrics: &Metrics,
+    class_name: &str,
+    class: &Class,
+    revision: &RevisionKey,
+) -> Result<()> {
+    match class.make_room(revision) {
+        Ok((room, evicted)) => {
+            record_evictions(metrics, class_name, &evicted);
+            if room.is_err() {
+                metrics.quota_refused(class_name, revision.namespace());
+            }
+            room
+        }
+        Err(error) => {
+            metrics.quota_refused(class_name, revision.namespace());
+            Err(error)
+        }
+    }
+}
+
 #[cfg(feature = "nixl")]
 async fn pull_from_peers(
     peers: &Arc<Peers>,
+    class_name: &str,
+    class: &Class,
     revision: &RevisionKey,
     store: &RevisionStore,
+    metrics: &Metrics,
 ) -> Result<()> {
+    if let Err(error) = ensure_room_with_eviction(metrics, class_name, class, revision) {
+        warn!(
+            class = class_name,
+            %revision,
+            error = %format_args!("{error:#}"),
+            "skipping peer pull: no room in store"
+        );
+        return Ok(());
+    }
     info!("this node has no checkpoint of the revision; asking the other nodes");
     let asked = Instant::now();
     let condemned = store.condemned()?;
-    match peers.pull(revision, store, &condemned).await? {
+    match peers
+        .pull(class_name, class, revision, store, &condemned)
+        .await?
+    {
         Some(peer) => info!(
             %peer,
             seconds = %seconds(asked),
@@ -643,13 +699,16 @@ async fn adopt_or_give_up(
     Err(error.context("the container starts over cold"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_for(
     store: &RevisionStore,
     pod: &Pod,
+    class_name: &str,
     class: &Class,
     revision: &RevisionKey,
     environment: &Environment,
     expected_key_id: Option<&str>,
+    metrics: &Metrics,
 ) -> Result<Plan> {
     let recaptured = match Recaptured::of(store, environment) {
         Ok(recaptured) => recaptured,
@@ -661,12 +720,14 @@ fn plan_for(
             Recaptured::Once
         }
     };
-    Ok(Plan::choose(
-        store.failed_before(),
-        Image::of_with_key(store, pod.gpus(), environment, expected_key_id)?,
-        class.room(revision),
-        recaptured,
-    ))
+    let image = Image::of_with_key(store, pod.gpus(), environment, expected_key_id)?;
+    let room = match image {
+        Image::Absent | Image::Stale(_) if !store.failed_before() => {
+            ensure_room_with_eviction(metrics, class_name, class, revision)
+        }
+        _ => Ok(()),
+    };
+    Ok(Plan::choose(store.failed_before(), image, room, recaptured))
 }
 
 async fn restore_from_store(
@@ -710,6 +771,7 @@ async fn bring_up(
     };
     info!(%revision, "keyed the pod's revision");
     let named = sandbox.annotations.get(&args.class_annotation);
+    let class_name = named.map(String::as_str).unwrap_or(DEFAULT_CLASS);
     let class = match node.classes.get(named.map(String::as_str)) {
         Ok(class) => class,
         Err(error) => return cold_boot_only(node, pod, shim, format!("{error:#}")).await,
@@ -736,7 +798,7 @@ async fn bring_up(
     {
         let _in_flight = node.metrics.in_flight(InFlightState::Pull);
         let asked = Instant::now();
-        pull_from_peers(peers, &revision, &store).await?;
+        pull_from_peers(peers, class_name, class, &revision, &store, &node.metrics).await?;
         if store.image_ready() {
             node.metrics.stepped(Step::Pull, asked.elapsed());
         }
@@ -744,10 +806,12 @@ async fn bring_up(
     match plan_for(
         &store,
         pod,
+        class_name,
         class,
         &revision,
         &node.environment,
         node.store_key_id(),
+        &node.metrics,
     )? {
         Plan::Restore(image) => {
             drop(guard);
@@ -757,7 +821,7 @@ async fn bring_up(
             drop(guard);
             cold_boot_only(node, pod, shim, because).await
         }
-        Plan::Capture => capture(node, pod, shim, &store).await,
+        Plan::Capture => capture(node, pod, shim, class_name, class, &store).await,
         Plan::Recapture(because) => {
             warn!(
                 because,
@@ -766,7 +830,7 @@ async fn bring_up(
             );
             store.retire_image()?;
             store.record_recapture(&node.environment)?;
-            capture(node, pod, shim, &store).await
+            capture(node, pod, shim, class_name, class, &store).await
         }
     }
 }
@@ -806,6 +870,8 @@ async fn capture(
     node: &Node,
     pod: &Pod,
     shim: &mut ShimClient,
+    class_name: &str,
+    class: &Class,
     store: &RevisionStore,
 ) -> Result<Served> {
     let _in_flight = node.metrics.in_flight(InFlightState::Capture);
@@ -821,6 +887,8 @@ async fn capture(
             shim,
             server,
             staging,
+            class,
+            store.revision(),
             &node.environment,
             &node.metrics,
         )
@@ -845,10 +913,38 @@ async fn capture(
         .await
         .context("encrypt checkpoint at rest")?;
     }
-    store.publish()?;
-    guard.disarm();
-    info!(image = %store.image_dir().display(), "checkpoint published on this node");
-    Ok(Served::Captured)
+    match class.check_publish(store.revision()) {
+        Ok((Ok(()), evicted)) => {
+            record_evictions(&node.metrics, class_name, &evicted);
+            store.publish()?;
+            guard.disarm();
+            info!(image = %store.image_dir().display(), "checkpoint published on this node");
+            Ok(Served::Captured)
+        }
+        Ok((Err(error), evicted)) => {
+            record_evictions(&node.metrics, class_name, &evicted);
+            node.metrics
+                .quota_refused(class_name, store.revision().namespace());
+            warn!(
+                class = class_name,
+                revision = %store.revision(),
+                error = %format_args!("{error:#}"),
+                "refused to publish checkpoint: exceeds store quota; dropping staged image"
+            );
+            Ok(Served::ColdBooted)
+        }
+        Err(error) => {
+            node.metrics
+                .quota_refused(class_name, store.revision().namespace());
+            warn!(
+                class = class_name,
+                revision = %store.revision(),
+                error = %format_args!("{error:#}"),
+                "could not verify store quota before publishing; dropping staged image"
+            );
+            Ok(Served::ColdBooted)
+        }
+    }
 }
 
 async fn look_after(node: &Node, sandbox: &Sandbox) -> Result<()> {
@@ -925,6 +1021,17 @@ async fn look_at_stores(node: &Arc<Node>) {
                     warn!(class = name, error = %format_args!("{error:#}"), "could not sweep a store")
                 }
             }
+            match class.evict_lru(None) {
+                Ok(evicted) => record_evictions(&node.metrics, name, &evicted),
+                Err(error) => {
+                    warn!(class = name, error = %format_args!("{error:#}"), "could not enforce LRU quota on a store")
+                }
+            }
+            node.metrics.store_limits(
+                name,
+                class.store_limit_bytes(),
+                class.namespace_limit_bytes(),
+            );
             seen.push((
                 name.to_string(),
                 class.usage(),
@@ -962,8 +1069,9 @@ async fn serve(args: Args) -> Result<()> {
         Class {
             dir: args.store_dir.clone(),
             min_free_gib: args.min_free_gib,
-            namespace_limit_gib: args.namespace_limit_gib,
-            retain_hours: args.retain_hours,
+            store_limit_gib: (args.store_limit_gib > 0).then_some(args.store_limit_gib),
+            namespace_limit_gib: (args.namespace_limit_gib > 0).then_some(args.namespace_limit_gib),
+            retain_hours: (args.retain_hours > 0).then_some(args.retain_hours),
         },
         args.classes_file.as_deref(),
     )?;
@@ -1716,6 +1824,7 @@ mod tests {
                 Class {
                     dir: dir.to_path_buf(),
                     min_free_gib: 0,
+                    store_limit_gib: None,
                     namespace_limit_gib: None,
                     retain_hours: None,
                 },
