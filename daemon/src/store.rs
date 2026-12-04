@@ -1181,19 +1181,25 @@ mod tests {
         assert_eq!(evicted[0].reason, EvictionReason::NamespaceQuota);
         assert!(!oldest.exists() && newer.join("image").is_dir());
 
-        // Now add another namespace so store total exceeds 2 GiB; store-wide LRU
+        // Now add two other namespaces each under the 1 GiB namespace cap so the
+        // store total (~2.2 GiB) exceeds the 2 GiB store cap; store-wide LRU
         // evicts the oldest across all namespaces ("serving/qwen/bbb").
-        let other = held(&dir, "batch/glm/ddd", 16, 1);
-        File::create(other.join("image/pages-2.img"))
+        let other1 = held(&dir, "batch/glm/ddd", 16, 1);
+        File::create(other1.join("image/pages-2.img"))
             .unwrap()
-            .set_len(1600 << 20)
+            .set_len(800 << 20)
+            .unwrap();
+        let other2 = held(&dir, "eval/mistral/fff", 16, 1);
+        File::create(other2.join("image/pages-2.img"))
+            .unwrap()
+            .set_len(800 << 20)
             .unwrap();
         let (room, evicted) = limited.make_room(&revision("team2/llama/eee")).unwrap();
         assert!(room.is_ok(), "{room:?}");
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].revision, revision("serving/qwen/bbb"));
         assert_eq!(evicted[0].reason, EvictionReason::StoreQuota);
-        assert!(!newer.exists() && other.join("image").is_dir());
+        assert!(!newer.exists() && other1.join("image").is_dir() && other2.join("image").is_dir());
 
         fs::remove_dir_all(dir).unwrap();
     }

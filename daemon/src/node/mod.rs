@@ -538,13 +538,15 @@ fn record_evictions(metrics: &Metrics, class_name: &str, evicted: &[Eviction]) {
     }
 }
 
-fn ensure_room_with_eviction(
+async fn ensure_room_with_eviction(
     metrics: &Metrics,
     class_name: &str,
     class: &Class,
     revision: &RevisionKey,
 ) -> Result<()> {
-    match class.make_room(revision) {
+    let class = class.clone();
+    let rev = revision.clone();
+    match process::blocking(move || class.make_room(&rev)).await {
         Ok((room, evicted)) => {
             record_evictions(metrics, class_name, &evicted);
             if room.is_err() {
@@ -568,7 +570,7 @@ async fn pull_from_peers(
     store: &RevisionStore,
     metrics: &Metrics,
 ) -> Result<()> {
-    if let Err(error) = ensure_room_with_eviction(metrics, class_name, class, revision) {
+    if let Err(error) = ensure_room_with_eviction(metrics, class_name, class, revision).await {
         warn!(
             class = class_name,
             %revision,
@@ -700,7 +702,7 @@ async fn adopt_or_give_up(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_for(
+async fn plan_for(
     store: &RevisionStore,
     pod: &Pod,
     class_name: &str,
@@ -723,7 +725,7 @@ fn plan_for(
     let image = Image::of_with_key(store, pod.gpus(), environment, expected_key_id)?;
     let room = match image {
         Image::Absent | Image::Stale(_) if !store.failed_before() => {
-            ensure_room_with_eviction(metrics, class_name, class, revision)
+            ensure_room_with_eviction(metrics, class_name, class, revision).await
         }
         _ => Ok(()),
     };
@@ -812,7 +814,9 @@ async fn bring_up(
         &node.environment,
         node.store_key_id(),
         &node.metrics,
-    )? {
+    )
+    .await?
+    {
         Plan::Restore(image) => {
             drop(guard);
             restore_from_store(node, pod, &store, image, shim).await
@@ -913,7 +917,9 @@ async fn capture(
         .await
         .context("encrypt checkpoint at rest")?;
     }
-    match class.check_publish(store.revision()) {
+    let class_owned = class.clone();
+    let rev_owned = store.revision().clone();
+    match process::blocking(move || class_owned.check_publish(&rev_owned)).await {
         Ok((Ok(()), evicted)) => {
             record_evictions(&node.metrics, class_name, &evicted);
             store.publish()?;

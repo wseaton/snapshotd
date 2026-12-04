@@ -249,7 +249,9 @@ impl Pod {
         })
         .await?;
         step::run_observed(Step::CopySharedMemoryOut, metrics, async {
-            let budget = class.available_budget(revision)?;
+            let class_owned = class.clone();
+            let rev_owned = revision.clone();
+            let budget = blocking(move || class_owned.available_budget(&rev_owned)).await?;
             copy_tree_bounded(&self.init.root("/dev/shm"), &image.join("shm"), budget).await?;
             fs::copy(self.init.root(SERVER_LOG), image.join("server.log"))
                 .context("copy the server's log")?;

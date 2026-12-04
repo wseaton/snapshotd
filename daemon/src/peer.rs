@@ -458,7 +458,14 @@ impl Peers {
                                 warn!(%peer, error = %format_args!("{error:#}"), "could not seal pulled checkpoint");
                                 continue;
                             }
-                            match class.check_publish(revision) {
+                            let class_owned = class.clone();
+                            let rev_owned = revision.clone();
+                            let checked = tokio::task::spawn_blocking(move || {
+                                class_owned.check_publish(&rev_owned)
+                            })
+                            .await
+                            .context("check store quota for pulled checkpoint panicked")?;
+                            match checked {
                                 Ok((Ok(()), evicted)) => {
                                     for eviction in &evicted {
                                         info!(
