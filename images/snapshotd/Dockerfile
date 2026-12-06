@@ -1,8 +1,9 @@
-ARG FEDORA_VERSION=42
+ARG UBI_IMAGE=registry.access.redhat.com/ubi10/ubi
+ARG EL_BUILD_IMAGE=almalinux:10
 
-FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS rust
+FROM ${UBI_IMAGE} AS rust
 RUN dnf install -y --setopt=install_weak_deps=False \
-        gcc gcc-c++ make pkgconf-pkg-config git-core curl ca-certificates \
+        gcc gcc-c++ make pkgconf-pkg-config git-core ca-certificates \
         openssl-devel binutils findutils which xz \
     && dnf clean all
 ARG RUST_VERSION=1.100.0
@@ -23,12 +24,19 @@ RUN set -eux; cd /src/daemon; \
     test "$(printf '%s\n' "$(newest GLIBC)" GLIBC_2.39 | sort -V | tail -1)" = GLIBC_2.39; \
     test "$(printf '%s\n' "$(newest OPENSSL)" OPENSSL_3.0.0 | sort -V | tail -1)" = OPENSSL_3.0.0
 
-FROM rust AS nixl
-RUN dnf install -y --setopt=install_weak_deps=False \
+FROM ${EL_BUILD_IMAGE} AS nixl
+RUN dnf install -y dnf-plugins-core epel-release \
+    && dnf config-manager --set-enabled crb \
+    && dnf install -y --setopt=install_weak_deps=False \
+        gcc gcc-c++ make pkgconf-pkg-config git-core ca-certificates \
+        openssl-devel binutils findutils which xz \
         cmake meson ninja-build autoconf automake libtool rdma-core rdma-core-devel \
         numactl-devel hwloc-devel libaio-devel liburing-devel libstdc++-devel \
         clang clang-devel llvm-devel python3 python3-devel pybind11-devel \
     && dnf clean all
+COPY --from=rust /root/.cargo /root/.cargo
+COPY --from=rust /root/.rustup /root/.rustup
+ENV PATH="/root/.cargo/bin:${PATH}"
 
 ARG UCX_REF=v1.23.2
 RUN git clone --depth 1 -b ${UCX_REF} https://github.com/openucx/ucx.git /src/ucx \
@@ -64,8 +72,11 @@ RUN grep -q "rev = \"${NIXL_REF}\"" /tmp/Cargo.toml \
 COPY daemon /src/daemon
 RUN cd /src/daemon && cargo build --release --locked --features nixl
 
-FROM rust AS criu
-RUN dnf install -y --setopt=install_weak_deps=False \
+FROM ${EL_BUILD_IMAGE} AS criu
+RUN dnf install -y dnf-plugins-core epel-release \
+    && dnf config-manager --set-enabled crb \
+    && dnf install -y --setopt=install_weak_deps=False \
+        gcc make pkgconf-pkg-config git-core binutils \
         libbsd-devel libcap-devel libnet-devel libnl3-devel protobuf-c-devel protobuf-devel \
         protobuf-compiler gnutls-devel nftables-devel libuuid-devel libselinux-devel python3 perl \
     && dnf clean all
@@ -79,8 +90,10 @@ RUN set -eux; \
     make -j"$(nproc)" criu; \
     ldd criu/criu | grep -q libselinux
 
-FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS e2e
+FROM ${UBI_IMAGE} AS e2e
 RUN dnf install -y --setopt=install_weak_deps=False \
+        https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm \
+    && dnf install -y --setopt=install_weak_deps=False \
         libbsd libcap libnet libnl3 protobuf-c gnutls nftables libuuid libselinux \
         util-linux openssl-libs \
     && dnf clean all
@@ -94,11 +107,14 @@ RUN set -eux; \
     snapshotd-shim --help > /dev/null; \
     stand-in --help > /dev/null
 
-FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS runtime
-RUN dnf install -y --setopt=install_weak_deps=False \
+FROM ${UBI_IMAGE} AS runtime
+RUN ARCH=$(uname -m) && dnf install -y --setopt=install_weak_deps=False \
+        --repofrompath="alma-baseos,https://repo.almalinux.org/almalinux/10/BaseOS/${ARCH}/os/" \
+        --repofrompath="alma-appstream,https://repo.almalinux.org/almalinux/10/AppStream/${ARCH}/os/" \
+        --nogpgcheck \
         rdma-core libibverbs libibverbs-utils librdmacm libibumad infiniband-diags \
         numactl-libs hwloc-libs \
-        libaio liburing libstdc++ python3 util-linux procps-ng findutils which \
+        libaio liburing libstdc++ python3 util-linux procps-ng findutils which openssl openssl-libs \
     && dnf clean all
 COPY --from=nixl /usr/local /usr/local
 COPY --from=nixl /etc/ld.so.conf.d/nixl.conf /etc/ld.so.conf.d/nixl.conf
@@ -118,8 +134,10 @@ ENV HOME=/tmp
 
 FROM runtime AS e2e-peers
 RUN dnf install -y --setopt=install_weak_deps=False \
+        https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm \
+    && dnf install -y --setopt=install_weak_deps=False \
         libbsd libcap libnet libnl3 protobuf-c gnutls nftables libuuid libselinux \
-        curl openssl \
+        openssl \
     && dnf clean all
 COPY --from=criu /src/criu/criu/criu /opt/tools/criu
 COPY --from=plain /src/daemon/target/release/examples/stand_in /usr/local/bin/stand-in

@@ -139,15 +139,35 @@ sequenceDiagram
   H-->>A: chunks over NIXL (RDMA or TCP), each encrypted with the key
 {% end %}
 
-- Daemons listen on localhost. Peers reach them through kube-rbac-proxy, which checks a projected
-  token (pod-bound, 10 minutes, audience `snapshotd-peers`) against the `snapshotd-peers`
-  ClusterRole.
-- The asker verifies the proxy's certificate against a cert-manager CA before sending its token.
-- Chunks go over NIXL, not the proxy, encrypted with a per-transfer AES-256-GCM key. File, offset
-  and length are authenticated.
-- A node pulls a revision once; pods starting together wait on that pull.
-- Each daemon has `--transfer-lanes` (default 2) concurrent transfers. A daemon with no free lane
-  answers busy; two daemons refusing each other back off by address.
+- Daemons listen on localhost. Peers reach them through kube-rbac-proxy over TLS 1.3
+  (`TLS_AES_256_GCM_SHA384`), which checks a projected token (pod-bound, 10 minutes, audience
+  `snapshotd-peers`) against the `snapshotd-peers` ClusterRole.
+- Peer TLS prefers FIPS-approved ML-KEM hybrid key exchange (`SecP384r1MLKEM1024`,
+  `SecP256r1MLKEM768`, plus `X25519MLKEM768` when OpenSSL FIPS mode is off), falling back to
+  `secp384r1`, and can be overridden with `--peer-tls-groups` (`SNAPSHOTD_PEER_TLS_GROUPS`).
+- The asker verifies the proxy's ECDSA P-384 certificate against a cert-manager CA before sending
+  its token.
+- Chunks go over NIXL, not the proxy, encrypted with a per-transfer AES-256-GCM key using
+  OpenSSL's FIPS 140-3 internal IV generation (`EVP_CTRL_AEAD_SET_IV_FIXED` +
+  `EVP_CTRL_GCM_IV_GEN`). File, offset and length are authenticated as AAD. Set
+  `--peer-encrypt=false` (`SNAPSHOTD_PEER_ENCRYPT=false`) on both peers to disable chunk
+  encryption over trusted fabrics, or `--peer-tls-min-version=1.2` for legacy proxies.
+- Node-local checkpoints are encrypted at rest by default (`--store-encrypt=true`, AES-256-GCM with
+  FIPS 140-3 internal IV generation) using an ephemeral per-boot 256-bit key in memory, or a
+  persistent 32-byte/64-hex key from `--store-key-file` (`SNAPSHOTD_STORE_KEY_FILE`). Set
+  `--store-encrypt=false` (`SNAPSHOTD_STORE_ENCRYPT=false`) to store plaintext (for example on
+  LUKS-encrypted NVMe when restoring 70B+ checkpoints). Across two H200 ConnectX-7 nodes with
+  `/run/snapshotd` on `emptyDir: { medium: Memory }`: at 6.0 GB, in-transit only ran at 23.7 Gbit/s
+  (2.05 s pull, 2.09 s same-node restore) vs full encryption at 16.5 Gbit/s (7.98 s pull incl. seal,
+  4.68 s restore incl. 2.55 s decrypt); at 68.7 GB (64 GiB), in-transit only ran at 26.2 Gbit/s
+  (21.04 s pull, 23.61 s restore) vs full encryption at 26.0 Gbit/s (53.97 s pull incl. 32.8 s seal,
+  43.44 s restore incl. 18.91 s decrypt).
+- A node pulls or captures a revision once; pods of the same revision starting together wait on
+  that pull or capture instead of duplicating work.
+- Each daemon prewarms `--transfer-lanes` (default 2) RDMA lanes at startup and auto-selects active
+  InfiniBand ports in `UCX_NET_DEVICES` when unset (`--auto-ib-devices`, default on). A daemon with
+  no free lane answers busy; two daemons refusing each other back off by address. Peer pulls write
+  through a tmpfs fast path when the store is RAM-backed.
 
 ### Choosing a peer
 
@@ -170,37 +190,53 @@ Among equally near holders, one with a free lane goes first. What it does not do
 A pod names a class with the annotation `snapshot.llm-d.ai/class` (default `default`). It is part
 of the template, so part of the revision. A class the node lacks means cold boot, no checkpoint.
 
-`default` comes from `--store-dir`, `--min-free-gib`, `--namespace-limit-gib` and
-`--retain-hours`. Others come from the JSON file in `SNAPSHOTD_CLASSES_FILE`:
+`default` comes from `--store-dir`, `--min-free-gib`, `--store-limit-gib`,
+`--namespace-limit-gib` and `--retain-hours`. Others come from the JSON file in
+`SNAPSHOTD_CLASSES_FILE`:
 
 ```json
 {
-  "shared": {"dir": "/stores/shared", "min_free_gib": 100, "namespace_limit_gib": 500, "retain_hours": 168}
+  "shared": {"dir": "/stores/shared", "min_free_gib": 100, "store_limit_gib": 2048, "namespace_limit_gib": 500, "retain_hours": 168}
 }
 ```
 
 - `dir`: where revisions go. Mount a PVC on the DaemonSet for any StorageClass.
-- `min_free_gib`: no checkpoint below this much free space (default 0).
-- `namespace_limit_gib`: above this, a namespace's new revisions cold boot.
-- `retain_hours`: remove a revision no pod has started for this long (default: keep).
+- `min_free_gib`: minimum free space required on the filesystem (CLI default `256`, JSON default `0`).
+- `store_limit_gib`: total GiB cap across all namespaces in the class (`0` for unlimited; default `0`).
+- `namespace_limit_gib`: per-namespace GiB cap (CLI default `512`, `0` for unlimited).
+- `retain_hours`: remove a revision no pod has started for this long (CLI default `168`, `0` for unlimited).
+
+When a capture, peer pull, publish, or periodic sweep would exceed `namespace_limit_gib`,
+`store_limit_gib`, or `min_free_gib`, `snapshotd` evicts least-recently-used revisions (skipping
+any revision with an active `incoming-*` staging directory) until the limit is met. If the new
+checkpoint still cannot fit (for example, a single image larger than its quota, or an oversized
+`/dev/shm` copy), the checkpoint is refused or dropped and the pod cold-boots cleanly.
 
 A class on a volume every node mounts holds one copy; nodes find it there without pulling.
 
-## Metrics
+## Metrics and probes
 
-Prometheus at `:9090/metrics` (`SNAPSHOTD_METRICS_LISTEN`). Stores are scanned and swept every
+Prometheus at `:9090/metrics` (`SNAPSHOTD_METRICS_LISTEN`), along with `/healthz` and `/readyz`
+(`/readyz` returns 200 once peer RDMA lanes finish warming). Stores are scanned and swept every
 `SNAPSHOTD_SWEEP_S` seconds (600).
 
 | Metric | Labels | Counts |
 | --- | --- | --- |
 | `snapshotd_pods_total` | `namespace`, `workload`, `how` | Pods brought up: `restore`, `capture`, `cold_boot`, `started_earlier` |
 | `snapshotd_pod_failures_total` | `namespace`, `workload` | Failed attempts |
+| `snapshotd_in_flight_pods` | `state` | Pods currently in a bring-up phase on this node |
 | `snapshotd_condemned_images_total` | `namespace`, `workload` | Checkpoints removed after pods failed to restore them in a row |
 | `snapshotd_abandoned_revisions_total` | `namespace`, `workload` | Revisions whose captures stopped after a recapture was condemned |
 | `snapshotd_step_seconds` | `step` | `cold_boot`, `checkpoint`, `restore`, `pull` |
+| `snapshotd_phase_seconds`, `snapshotd_phase_failures_total` | `phase` | Duration and failures of each checkpoint or restore sub-phase |
+| `snapshotd_peer_transfer_bytes_total`, `snapshotd_peer_transfers_total` | `direction` (`outcome`) | Peer checkpoint bytes and transfers sent or received |
+| `snapshotd_peer_lanes_busy`, `snapshotd_peer_lanes_total` | | Peer RDMA transfer lanes in use and configured |
+| `snapshotd_peer_lane_init_seconds` | | Time to initialize and register a peer RDMA lane |
 | `snapshotd_store_bytes`, `snapshotd_store_revisions` | `class`, `namespace`, `workload` | What a class holds |
-| `snapshotd_store_free_bytes` | `class` | Free space |
+| `snapshotd_store_free_bytes`, `snapshotd_store_limit_bytes`, `snapshotd_store_namespace_limit_bytes` | `class` | Free space and configured byte caps (`0` when unlimited) |
 | `snapshotd_swept_revisions_total`, `snapshotd_swept_bytes_total` | `class` | Removed past retention |
+| `snapshotd_evicted_revisions_total`, `snapshotd_evicted_bytes_total` | `class`, `reason` | Evicted by LRU (`namespace_quota`, `store_quota`, `low_space`) |
+| `snapshotd_quota_refusals_total` | `class`, `namespace` | Checkpoints refused or dropped because quota could not be met |
 | `snapshotd_timeslice_operations_total` | `action`, `outcome` | [Time-slicing](@/timeslicing.md) operations |
 | `snapshotd_timeslice_operation_seconds` | `action` | Their duration |
 

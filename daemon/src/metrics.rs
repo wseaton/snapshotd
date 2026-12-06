@@ -24,7 +24,7 @@ use tokio::net::TcpListener;
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
-use crate::store::Usage;
+use crate::store::{EvictionReason, Usage};
 
 const OPENMETRICS: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
 
@@ -102,6 +102,21 @@ label_values! {
         Complete => "complete",
         Failed => "failed",
     }
+    EvictReason {
+        NamespaceQuota => "namespace_quota",
+        StoreQuota => "store_quota",
+        LowSpace => "low_space",
+    }
+}
+
+impl From<EvictionReason> for EvictReason {
+    fn from(reason: EvictionReason) -> Self {
+        match reason {
+            EvictionReason::NamespaceQuota => Self::NamespaceQuota,
+            EvictionReason::StoreQuota => Self::StoreQuota,
+            EvictionReason::LowSpace => Self::LowSpace,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -156,6 +171,18 @@ struct Class {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct Evicted {
+    class: String,
+    reason: EvictReason,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct QuotaRefusal {
+    class: String,
+    namespace: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct Operated {
     action: Action,
     outcome: Outcome,
@@ -197,8 +224,13 @@ pub struct Metrics {
     store_bytes: Family<Stored, Gauge>,
     store_revisions: Family<Stored, Gauge>,
     store_free_bytes: Family<Class, Gauge>,
+    store_limit_bytes: Family<Class, Gauge>,
+    store_namespace_limit_bytes: Family<Class, Gauge>,
     swept_revisions: Family<Class, Counter>,
     swept_bytes: Family<Class, Counter>,
+    evicted_revisions: Family<Evicted, Counter>,
+    evicted_bytes: Family<Evicted, Counter>,
+    quota_refusals: Family<QuotaRefusal, Counter>,
     timeslice_operations: Family<Operated, Counter>,
     timeslice_operation_seconds: Seconds<Acted>,
 }
@@ -228,8 +260,13 @@ impl Default for Metrics {
             store_bytes: Family::default(),
             store_revisions: Family::default(),
             store_free_bytes: Family::default(),
+            store_limit_bytes: Family::default(),
+            store_namespace_limit_bytes: Family::default(),
             swept_revisions: Family::default(),
             swept_bytes: Family::default(),
+            evicted_revisions: Family::default(),
+            evicted_bytes: Family::default(),
+            quota_refusals: Family::default(),
             timeslice_operations: Family::default(),
             timeslice_operation_seconds: Family::new_with_constructor(seconds),
         };
@@ -315,6 +352,16 @@ impl Default for Metrics {
             metrics.store_free_bytes.clone(),
         );
         registry.register(
+            "store_limit_bytes",
+            "Configured total byte cap for a store class (0 when unlimited)",
+            metrics.store_limit_bytes.clone(),
+        );
+        registry.register(
+            "store_namespace_limit_bytes",
+            "Configured per-namespace byte cap for a store class (0 when unlimited)",
+            metrics.store_namespace_limit_bytes.clone(),
+        );
+        registry.register(
             "swept_revisions",
             "Revisions removed for being unused past the class's retention",
             metrics.swept_revisions.clone(),
@@ -323,6 +370,21 @@ impl Default for Metrics {
             "swept_bytes",
             "Bytes those revisions held",
             metrics.swept_bytes.clone(),
+        );
+        registry.register(
+            "evicted_revisions",
+            "Revisions evicted by LRU to enforce store quotas or free space",
+            metrics.evicted_revisions.clone(),
+        );
+        registry.register(
+            "evicted_bytes",
+            "Bytes reclaimed by LRU eviction",
+            metrics.evicted_bytes.clone(),
+        );
+        registry.register(
+            "quota_refusals",
+            "Checkpoints refused or dropped because store or namespace quota could not be met",
+            metrics.quota_refusals.clone(),
         );
         registry.register(
             "timeslice_operations",
@@ -501,6 +563,43 @@ impl Metrics {
         self.swept_bytes.get_or_create(&class).inc_by(bytes);
     }
 
+    pub fn store_limits(
+        &self,
+        class: &str,
+        store_limit: Option<u64>,
+        namespace_limit: Option<u64>,
+    ) {
+        let label = Class {
+            class: class.to_string(),
+        };
+        self.store_limit_bytes
+            .get_or_create(&label)
+            .set(clamped(store_limit.unwrap_or(0)));
+        self.store_namespace_limit_bytes
+            .get_or_create(&label)
+            .set(clamped(namespace_limit.unwrap_or(0)));
+    }
+
+    pub fn evicted(&self, class: &str, reason: EvictionReason, revisions: u64, bytes: u64) {
+        let label = Evicted {
+            class: class.to_string(),
+            reason: reason.into(),
+        };
+        self.evicted_revisions
+            .get_or_create(&label)
+            .inc_by(revisions);
+        self.evicted_bytes.get_or_create(&label).inc_by(bytes);
+    }
+
+    pub fn quota_refused(&self, class: &str, namespace: &str) {
+        self.quota_refusals
+            .get_or_create(&QuotaRefusal {
+                class: class.to_string(),
+                namespace: namespace.to_string(),
+            })
+            .inc();
+    }
+
     pub fn operated(&self, action: Action, outcome: Outcome, took: Duration) {
         self.timeslice_operations
             .get_or_create(&Operated { action, outcome })
@@ -596,7 +695,7 @@ mod tests {
     use crate::metrics::{
         Action, Direction, How, InFlightState, Metrics, Outcome, PeerOutcome, Phase, Step,
     };
-    use crate::store::Usage;
+    use crate::store::{EvictionReason, Usage};
 
     fn usage(namespace: &str, workload: &str, bytes: u64, revisions: u64) -> Usage {
         Usage {
@@ -696,6 +795,27 @@ mod tests {
             r#"snapshotd_peer_transfer_bytes_total{direction="send"} 1024"#,
             r#"snapshotd_peer_transfers_total{direction="send",outcome="ok"} 1"#,
             r#"snapshotd_peer_transfers_total{direction="receive",outcome="busy"} 1"#,
+        ] {
+            assert!(text.contains(line), "no {line:?} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn store_limits_evictions_and_quota_refusals_are_reported() {
+        let metrics = Metrics::default();
+        metrics.store_limits("default", Some(2 << 30), Some(1 << 30));
+        metrics.evicted("default", EvictionReason::NamespaceQuota, 2, 4096);
+        metrics.evicted("default", EvictionReason::StoreQuota, 1, 2048);
+        metrics.quota_refused("default", "serving");
+        let text = metrics.text().unwrap();
+        for line in [
+            r#"snapshotd_store_limit_bytes{class="default"} 2147483648"#,
+            r#"snapshotd_store_namespace_limit_bytes{class="default"} 1073741824"#,
+            r#"snapshotd_evicted_revisions_total{class="default",reason="namespace_quota"} 2"#,
+            r#"snapshotd_evicted_bytes_total{class="default",reason="namespace_quota"} 4096"#,
+            r#"snapshotd_evicted_revisions_total{class="default",reason="store_quota"} 1"#,
+            r#"snapshotd_evicted_bytes_total{class="default",reason="store_quota"} 2048"#,
+            r#"snapshotd_quota_refusals_total{class="default",namespace="serving"} 1"#,
         ] {
             assert!(text.contains(line), "no {line:?} in:\n{text}");
         }

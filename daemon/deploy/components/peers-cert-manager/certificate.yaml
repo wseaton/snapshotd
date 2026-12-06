@@ -15,7 +15,7 @@ spec:
   secretName: snapshotd-peers-ca
   privateKey:
     algorithm: ECDSA
-    size: 256
+    size: 384
     rotationPolicy: Never
   issuerRef:
     name: snapshotd-selfsigned
@@ -41,7 +41,7 @@ spec:
     - server auth
   privateKey:
     algorithm: ECDSA
-    size: 256
+    size: 384
     rotationPolicy: Always
   issuerRef:
     name: snapshotd-peers

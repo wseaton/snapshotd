@@ -70,6 +70,10 @@ pub struct Manifest {
     /// manifest written before it was recorded.
     #[serde(default)]
     pub environment: Option<Environment>,
+    /// Fingerprint of the node-local `StoreKey` that encrypted this checkpoint
+    /// at rest, or `None` when stored in plaintext.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_key_id: Option<String>,
 }
 
 pub const NO_IMAGE_ID: &str = "it records no image id";
@@ -148,6 +152,20 @@ impl Manifest {
         }
         Ok(None)
     }
+
+    /// Why a checkpoint's at-rest encryption state does not match the node's
+    /// configured store key (`expected_key_id`), or `None` if it matches.
+    pub fn key_refusal(&self, expected_key_id: Option<&str>) -> Option<String> {
+        match (self.encryption_key_id.as_deref(), expected_key_id) {
+            (None, None) => None,
+            (Some(actual), Some(expected)) if actual == expected => None,
+            (None, Some(_)) => Some("it is not encrypted and store encryption is enabled".into()),
+            (Some(_), None) => Some("it is encrypted and store encryption is disabled".into()),
+            (Some(actual), Some(expected)) => Some(format!(
+                "it was encrypted with key {actual} and this node uses key {expected}"
+            )),
+        }
+    }
 }
 
 /// Why a checkpoint taken in `environment` and named `image` is not worth
@@ -212,6 +230,7 @@ mod tests {
             gpus: gpus(minors),
             address: "10.0.2.165".parse().unwrap(),
             environment: Some(environment()),
+            encryption_key_id: None,
         }
     }
 

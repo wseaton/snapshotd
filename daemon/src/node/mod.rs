@@ -39,6 +39,7 @@ use tracing::{Instrument, debug, error, info, info_span, warn};
 
 use crate::cri::{Runtime, Sandbox};
 use crate::cuda::Gpu;
+use crate::encrypt::{self, StoreKey};
 use crate::metrics::{self, How, InFlightState, Metrics, Step};
 use crate::node::environment::Environment;
 use crate::node::manifest::{ImageId, Manifest, NO_IMAGE_ID, Refusal};
@@ -52,7 +53,9 @@ use crate::peer::{self, Peers};
 use crate::podresources;
 #[cfg(feature = "nixl")]
 use crate::store::directory_bytes;
-use crate::store::{Class, Classes, CondemnAfter, RevisionKey, RevisionStore, Workload};
+use crate::store::{
+    Class, Classes, CondemnAfter, DEFAULT_CLASS, Eviction, RevisionKey, RevisionStore, Workload,
+};
 use crate::timeslice;
 use crate::vllm::{Control, Endpoint, Lifecycle, Transport};
 
@@ -111,16 +114,21 @@ pub struct Args {
     /// Free space the store must have before a checkpoint is taken.
     #[arg(long, env = "SNAPSHOTD_MIN_FREE_GIB", default_value_t = 256)]
     min_free_gib: u64,
-    /// GiB one namespace may hold in the store before its checkpoints stop
-    /// being taken.
-    #[arg(long, env = "SNAPSHOTD_NAMESPACE_LIMIT_GIB")]
-    namespace_limit_gib: Option<u64>,
-    /// Hours the store keeps a revision after a pod of it last started.
-    #[arg(long, env = "SNAPSHOTD_RETAIN_HOURS")]
-    retain_hours: Option<u64>,
+    /// Total GiB the default store class may hold across all namespaces (`0`
+    /// for unlimited, bounded only by `--min-free-gib`).
+    #[arg(long, env = "SNAPSHOTD_STORE_LIMIT_GIB", default_value_t = 0)]
+    store_limit_gib: u64,
+    /// GiB one namespace may hold in the store before LRU eviction runs or new
+    /// checkpoints are refused (`0` for unlimited).
+    #[arg(long, env = "SNAPSHOTD_NAMESPACE_LIMIT_GIB", default_value_t = 512)]
+    namespace_limit_gib: u64,
+    /// Hours the store keeps a revision after a pod of it last started (`0`
+    /// for unlimited).
+    #[arg(long, env = "SNAPSHOTD_RETAIN_HOURS", default_value_t = 168)]
+    retain_hours: u64,
     /// JSON file of more store classes: an object of name to `dir` and,
-    /// optionally, `min_free_gib`, `namespace_limit_gib` and `retain_hours`.
-    /// The options above describe the class `default`.
+    /// optionally, `min_free_gib`, `store_limit_gib`, `namespace_limit_gib`
+    /// and `retain_hours`. The options above describe the class `default`.
     #[arg(long, env = "SNAPSHOTD_CLASSES_FILE")]
     classes_file: Option<PathBuf>,
     /// Pod annotation that names the store class a pod's checkpoints go to.
@@ -190,6 +198,21 @@ pub struct Args {
     /// that reads the image, before it is removed from this node.
     #[arg(long, env = "SNAPSHOTD_CONDEMN_AFTER", default_value = "2")]
     condemn_after: CondemnAfter,
+    /// Encrypt checkpoint files at rest in the node's local store with
+    /// AES-256-GCM (FIPS 140-3 internal IV generation). Set `--store-encrypt=false`
+    /// to store checkpoints in plaintext.
+    #[arg(
+        long,
+        env = "SNAPSHOTD_STORE_ENCRYPT",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    store_encrypt: bool,
+    /// File holding a 32-byte raw or 64-hex-character AES-256 key for
+    /// node-local checkpoint encryption. When omitted and `--store-encrypt=true`,
+    /// an ephemeral per-boot key is generated in memory.
+    #[arg(long, env = "SNAPSHOTD_STORE_KEY_FILE")]
+    store_key_file: Option<PathBuf>,
     #[command(flatten)]
     pod: pod::Options,
     #[command(flatten)]
@@ -203,17 +226,20 @@ struct Node {
     args: Args,
     environment: Environment,
     classes: Classes,
+    store_key: Option<Arc<StoreKey>>,
     metrics: Arc<Metrics>,
     #[cfg(feature = "nixl")]
     peers: Option<Arc<Peers>>,
-    /// A lock for each revision, held while its checkpoint is pulled, so
-    /// pods of one revision that start together pull it once.
     /// Per-revision lock held while pulling from peers or capturing locally,
     /// so pods of the same revision starting together do not duplicate work.
     revisions: std::sync::Mutex<HashMap<RevisionKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Node {
+    fn store_key_id(&self) -> Option<&str> {
+        self.store_key.as_deref().map(StoreKey::key_id)
+    }
+
     fn revision_turn(&self, revision: &RevisionKey) -> Result<Arc<tokio::sync::Mutex<()>>> {
         let mut revisions = self
             .revisions
@@ -234,12 +260,25 @@ enum Image {
 }
 
 impl Image {
+    #[cfg(test)]
     fn of(store: &RevisionStore, gpus: &[Gpu], node: &Environment) -> Result<Self> {
+        Self::of_with_key(store, gpus, node, None)
+    }
+
+    fn of_with_key(
+        store: &RevisionStore,
+        gpus: &[Gpu],
+        node: &Environment,
+        expected_key_id: Option<&str>,
+    ) -> Result<Self> {
         if !store.image_ready() {
             return Ok(Self::Absent);
         }
         let image = store.image_dir();
         let manifest = Manifest::load(&image)?;
+        if let Some(reason) = manifest.key_refusal(expected_key_id) {
+            return Ok(Self::Stale(reason));
+        }
         Ok(match manifest.refusal(&image, gpus, node)? {
             Some(Refusal::Pod(reason)) => Self::Unusable(reason),
             Some(Refusal::Node(reason)) => Self::Stale(reason),
@@ -487,16 +526,67 @@ fn configured(label: &str) -> Option<&str> {
     (!label.is_empty()).then_some(label)
 }
 
+fn record_evictions(metrics: &Metrics, class_name: &str, evicted: &[Eviction]) {
+    for eviction in evicted {
+        info!(
+            class = class_name,
+            revision = %eviction.revision,
+            reason = ?eviction.reason,
+            gib = %report::gib(eviction.bytes),
+            "evicted a least-recently-used revision to enforce store limits"
+        );
+        metrics.evicted(class_name, eviction.reason, 1, eviction.bytes);
+    }
+}
+
+async fn ensure_room_with_eviction(
+    metrics: &Metrics,
+    class_name: &str,
+    class: &Class,
+    revision: &RevisionKey,
+) -> Result<()> {
+    let class = class.clone();
+    let rev = revision.clone();
+    match process::blocking(move || class.make_room(&rev)).await {
+        Ok((room, evicted)) => {
+            record_evictions(metrics, class_name, &evicted);
+            if room.is_err() {
+                metrics.quota_refused(class_name, revision.namespace());
+            }
+            room
+        }
+        Err(error) => {
+            metrics.quota_refused(class_name, revision.namespace());
+            Err(error)
+        }
+    }
+}
+
 #[cfg(feature = "nixl")]
 async fn pull_from_peers(
     peers: &Arc<Peers>,
+    class_name: &str,
+    class: &Class,
     revision: &RevisionKey,
     store: &RevisionStore,
+    metrics: &Metrics,
 ) -> Result<()> {
+    if let Err(error) = ensure_room_with_eviction(metrics, class_name, class, revision).await {
+        warn!(
+            class = class_name,
+            %revision,
+            error = %format_args!("{error:#}"),
+            "skipping peer pull: no room in store"
+        );
+        return Ok(());
+    }
     info!("this node has no checkpoint of the revision; asking the other nodes");
     let asked = Instant::now();
     let condemned = store.condemned()?;
-    match peers.pull(revision, store, &condemned).await? {
+    match peers
+        .pull(class_name, class, revision, store, &condemned)
+        .await?
+    {
         Some(peer) => info!(
             %peer,
             seconds = %seconds(asked),
@@ -612,12 +702,16 @@ async fn adopt_or_give_up(
     Err(error.context("the container starts over cold"))
 }
 
-fn plan_for(
+#[allow(clippy::too_many_arguments)]
+async fn plan_for(
     store: &RevisionStore,
     pod: &Pod,
+    class_name: &str,
     class: &Class,
     revision: &RevisionKey,
     environment: &Environment,
+    expected_key_id: Option<&str>,
+    metrics: &Metrics,
 ) -> Result<Plan> {
     let recaptured = match Recaptured::of(store, environment) {
         Ok(recaptured) => recaptured,
@@ -629,12 +723,14 @@ fn plan_for(
             Recaptured::Once
         }
     };
-    Ok(Plan::choose(
-        store.failed_before(),
-        Image::of(store, pod.gpus(), environment)?,
-        class.room(revision),
-        recaptured,
-    ))
+    let image = Image::of_with_key(store, pod.gpus(), environment, expected_key_id)?;
+    let room = match image {
+        Image::Absent | Image::Stale(_) if !store.failed_before() => {
+            ensure_room_with_eviction(metrics, class_name, class, revision).await
+        }
+        _ => Ok(()),
+    };
+    Ok(Plan::choose(store.failed_before(), image, room, recaptured))
 }
 
 async fn restore_from_store(
@@ -647,7 +743,9 @@ async fn restore_from_store(
     let _in_flight = node.metrics.in_flight(InFlightState::Restore);
     info!(%image, "restoring the revision's checkpoint");
     let asked = Instant::now();
-    let restored = pod.restore(&store.image_dir(), &node.metrics).await;
+    let restored = pod
+        .restore(&store.image_dir(), node.store_key.as_ref(), &node.metrics)
+        .await;
     adopt_or_give_up(node, restored, pod, store, Some(image), shim).await?;
     node.metrics.stepped(Step::Restore, asked.elapsed());
     Ok(Served::Restored)
@@ -676,6 +774,7 @@ async fn bring_up(
     };
     info!(%revision, "keyed the pod's revision");
     let named = sandbox.annotations.get(&args.class_annotation);
+    let class_name = named.map(String::as_str).unwrap_or(DEFAULT_CLASS);
     let class = match node.classes.get(named.map(String::as_str)) {
         Ok(class) => class,
         Err(error) => return cold_boot_only(node, pod, shim, format!("{error:#}")).await,
@@ -688,7 +787,8 @@ async fn bring_up(
     }
     let store = RevisionStore::open(&class.dir, &revision, &sandbox.uid)?;
     if !store.failed_before()
-        && let Image::Usable(image) = Image::of(&store, pod.gpus(), &node.environment)?
+        && let Image::Usable(image) =
+            Image::of_with_key(&store, pod.gpus(), &node.environment, node.store_key_id())?
     {
         return restore_from_store(node, pod, &store, image, shim).await;
     }
@@ -701,12 +801,23 @@ async fn bring_up(
     {
         let _in_flight = node.metrics.in_flight(InFlightState::Pull);
         let asked = Instant::now();
-        pull_from_peers(peers, &revision, &store).await?;
+        pull_from_peers(peers, class_name, class, &revision, &store, &node.metrics).await?;
         if store.image_ready() {
             node.metrics.stepped(Step::Pull, asked.elapsed());
         }
     }
-    match plan_for(&store, pod, class, &revision, &node.environment)? {
+    match plan_for(
+        &store,
+        pod,
+        class_name,
+        class,
+        &revision,
+        &node.environment,
+        node.store_key_id(),
+        &node.metrics,
+    )
+    .await?
+    {
         Plan::Restore(image) => {
             drop(guard);
             restore_from_store(node, pod, &store, image, shim).await
@@ -715,7 +826,7 @@ async fn bring_up(
             drop(guard);
             cold_boot_only(node, pod, shim, because).await
         }
-        Plan::Capture => capture(node, pod, shim, &store).await,
+        Plan::Capture => capture(node, pod, shim, class_name, class, &store).await,
         Plan::Recapture(because) => {
             warn!(
                 because,
@@ -724,7 +835,7 @@ async fn bring_up(
             );
             store.retire_image()?;
             store.record_recapture(&node.environment)?;
-            capture(node, pod, shim, &store).await
+            capture(node, pod, shim, class_name, class, &store).await
         }
     }
 }
@@ -764,6 +875,8 @@ async fn capture(
     node: &Node,
     pod: &Pod,
     shim: &mut ShimClient,
+    class_name: &str,
+    class: &Class,
     store: &RevisionStore,
 ) -> Result<Served> {
     let _in_flight = node.metrics.in_flight(InFlightState::Capture);
@@ -779,22 +892,66 @@ async fn capture(
             shim,
             server,
             staging,
+            class,
+            store.revision(),
             &node.environment,
             &node.metrics,
         )
         .await?;
         node.metrics.stepped(Step::Checkpoint, asked.elapsed());
         let asked = Instant::now();
-        let restored = pod.restore(staging, &node.metrics).await?;
+        let restored = pod.restore(staging, None, &node.metrics).await?;
         node.metrics.stepped(Step::Restore, asked.elapsed());
         Ok(restored)
     }
     .await;
     adopt_or_give_up(node, cycled, pod, store, None, shim).await?;
-    store.publish()?;
-    guard.disarm();
-    info!(image = %store.image_dir().display(), "checkpoint published on this node");
-    Ok(Served::Captured)
+    if let Some(key) = &node.store_key {
+        let dir = staging.to_path_buf();
+        let key = Arc::clone(key);
+        process::blocking(move || -> Result<()> {
+            encrypt::seal_dir(&dir, &key)?;
+            let mut manifest = Manifest::load(&dir)?;
+            manifest.encryption_key_id = Some(key.key_id().to_string());
+            manifest.save(&dir)
+        })
+        .await
+        .context("encrypt checkpoint at rest")?;
+    }
+    let class_owned = class.clone();
+    let rev_owned = store.revision().clone();
+    match process::blocking(move || class_owned.check_publish(&rev_owned)).await {
+        Ok((Ok(()), evicted)) => {
+            record_evictions(&node.metrics, class_name, &evicted);
+            store.publish()?;
+            guard.disarm();
+            info!(image = %store.image_dir().display(), "checkpoint published on this node");
+            Ok(Served::Captured)
+        }
+        Ok((Err(error), evicted)) => {
+            record_evictions(&node.metrics, class_name, &evicted);
+            node.metrics
+                .quota_refused(class_name, store.revision().namespace());
+            warn!(
+                class = class_name,
+                revision = %store.revision(),
+                error = %format_args!("{error:#}"),
+                "refused to publish checkpoint: exceeds store quota; dropping staged image"
+            );
+            Ok(Served::ColdBooted)
+        }
+        Err(error) => {
+            node.metrics
+                .quota_refused(class_name, store.revision().namespace());
+            warn!(
+                class = class_name,
+                revision = %store.revision(),
+                error = %format_args!("{error:#}"),
+                "could not verify store quota before publishing; dropping staged image"
+            );
+            Ok(Served::ColdBooted)
+        }
+    }
 }
 
 async fn look_after(node: &Node, sandbox: &Sandbox) -> Result<()> {
@@ -871,6 +1028,17 @@ async fn look_at_stores(node: &Arc<Node>) {
                     warn!(class = name, error = %format_args!("{error:#}"), "could not sweep a store")
                 }
             }
+            match class.evict_lru(None) {
+                Ok(evicted) => record_evictions(&node.metrics, name, &evicted),
+                Err(error) => {
+                    warn!(class = name, error = %format_args!("{error:#}"), "could not enforce LRU quota on a store")
+                }
+            }
+            node.metrics.store_limits(
+                name,
+                class.store_limit_bytes(),
+                class.namespace_limit_bytes(),
+            );
             seen.push((
                 name.to_string(),
                 class.usage(),
@@ -908,8 +1076,9 @@ async fn serve(args: Args) -> Result<()> {
         Class {
             dir: args.store_dir.clone(),
             min_free_gib: args.min_free_gib,
-            namespace_limit_gib: args.namespace_limit_gib,
-            retain_hours: args.retain_hours,
+            store_limit_gib: (args.store_limit_gib > 0).then_some(args.store_limit_gib),
+            namespace_limit_gib: (args.namespace_limit_gib > 0).then_some(args.namespace_limit_gib),
+            retain_hours: (args.retain_hours > 0).then_some(args.retain_hours),
         },
         args.classes_file.as_deref(),
     )?;
@@ -921,6 +1090,31 @@ async fn serve(args: Args) -> Result<()> {
     let environment = Environment::of_node(&args.pod.tools_dir)
         .context("read the environment checkpoints depend on")?;
     info!(%environment, "checkpoints are taken and checked in this environment");
+    let store_key = if args.store_encrypt {
+        let key = match &args.store_key_file {
+            Some(path) => {
+                let key = StoreKey::from_file(path)?;
+                info!(
+                    key_id = key.key_id(),
+                    path = %path.display(),
+                    "node-local checkpoint encryption enabled (key file)"
+                );
+                key
+            }
+            None => {
+                let key = StoreKey::ephemeral()?;
+                info!(
+                    key_id = key.key_id(),
+                    "node-local checkpoint encryption enabled (ephemeral per-boot key)"
+                );
+                key
+            }
+        };
+        Some(Arc::new(key))
+    } else {
+        info!("node-local checkpoint encryption disabled (--store-encrypt=false)");
+        None
+    };
     let metrics = Arc::new(Metrics::default());
     metrics::start(args.metrics_listen, Arc::clone(&metrics)).await?;
     let node = Arc::new(Node {
@@ -929,11 +1123,13 @@ async fn serve(args: Args) -> Result<()> {
             &args.peers,
             classes.clone(),
             environment.clone(),
+            store_key.clone(),
             Arc::clone(&metrics),
         )
         .await?,
         environment,
         classes,
+        store_key,
         metrics,
         revisions: std::sync::Mutex::default(),
         args,
@@ -1473,6 +1669,7 @@ mod tests {
             gpus: gpus(minors),
             address: "10.0.2.165".parse().unwrap(),
             environment,
+            encryption_key_id: None,
         }
         .save(&store.image_dir())
         .unwrap();
@@ -1634,6 +1831,7 @@ mod tests {
                 Class {
                     dir: dir.to_path_buf(),
                     min_free_gib: 0,
+                    store_limit_gib: None,
                     namespace_limit_gib: None,
                     retain_hours: None,
                 },
@@ -1641,6 +1839,7 @@ mod tests {
             )
             .unwrap(),
             environment,
+            store_key: None,
             metrics: Arc::new(Metrics::default()),
             #[cfg(feature = "nixl")]
             peers: None,
