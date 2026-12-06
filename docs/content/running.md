@@ -190,19 +190,27 @@ Among equally near holders, one with a free lane goes first. What it does not do
 A pod names a class with the annotation `snapshot.llm-d.ai/class` (default `default`). It is part
 of the template, so part of the revision. A class the node lacks means cold boot, no checkpoint.
 
-`default` comes from `--store-dir`, `--min-free-gib`, `--namespace-limit-gib` and
-`--retain-hours`. Others come from the JSON file in `SNAPSHOTD_CLASSES_FILE`:
+`default` comes from `--store-dir`, `--min-free-gib`, `--store-limit-gib`,
+`--namespace-limit-gib` and `--retain-hours`. Others come from the JSON file in
+`SNAPSHOTD_CLASSES_FILE`:
 
 ```json
 {
-  "shared": {"dir": "/stores/shared", "min_free_gib": 100, "namespace_limit_gib": 500, "retain_hours": 168}
+  "shared": {"dir": "/stores/shared", "min_free_gib": 100, "store_limit_gib": 2048, "namespace_limit_gib": 500, "retain_hours": 168}
 }
 ```
 
 - `dir`: where revisions go. Mount a PVC on the DaemonSet for any StorageClass.
-- `min_free_gib`: no checkpoint below this much free space (default 0).
-- `namespace_limit_gib`: above this, a namespace's new revisions cold boot.
-- `retain_hours`: remove a revision no pod has started for this long (default: keep).
+- `min_free_gib`: minimum free space required on the filesystem (CLI default `256`, JSON default `0`).
+- `store_limit_gib`: total GiB cap across all namespaces in the class (`0` for unlimited; default `0`).
+- `namespace_limit_gib`: per-namespace GiB cap (CLI default `512`, `0` for unlimited).
+- `retain_hours`: remove a revision no pod has started for this long (CLI default `168`, `0` for unlimited).
+
+When a capture, peer pull, publish, or periodic sweep would exceed `namespace_limit_gib`,
+`store_limit_gib`, or `min_free_gib`, `snapshotd` evicts least-recently-used revisions (skipping
+any revision with an active `incoming-*` staging directory) until the limit is met. If the new
+checkpoint still cannot fit (for example, a single image larger than its quota, or an oversized
+`/dev/shm` copy), the checkpoint is refused or dropped and the pod cold-boots cleanly.
 
 A class on a volume every node mounts holds one copy; nodes find it there without pulling.
 
@@ -225,8 +233,10 @@ Prometheus at `:9090/metrics` (`SNAPSHOTD_METRICS_LISTEN`), along with `/healthz
 | `snapshotd_peer_lanes_busy`, `snapshotd_peer_lanes_total` | | Peer RDMA transfer lanes in use and configured |
 | `snapshotd_peer_lane_init_seconds` | | Time to initialize and register a peer RDMA lane |
 | `snapshotd_store_bytes`, `snapshotd_store_revisions` | `class`, `namespace`, `workload` | What a class holds |
-| `snapshotd_store_free_bytes` | `class` | Free space |
+| `snapshotd_store_free_bytes`, `snapshotd_store_limit_bytes`, `snapshotd_store_namespace_limit_bytes` | `class` | Free space and configured byte caps (`0` when unlimited) |
 | `snapshotd_swept_revisions_total`, `snapshotd_swept_bytes_total` | `class` | Removed past retention |
+| `snapshotd_evicted_revisions_total`, `snapshotd_evicted_bytes_total` | `class`, `reason` | Evicted by LRU (`namespace_quota`, `store_quota`, `low_space`) |
+| `snapshotd_quota_refusals_total` | `class`, `namespace` | Checkpoints refused or dropped because quota could not be met |
 | `snapshotd_timeslice_operations_total` | `action`, `outcome` | [Time-slicing](@/timeslicing.md) operations |
 | `snapshotd_timeslice_operation_seconds` | `action` | Their duration |
 
