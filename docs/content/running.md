@@ -159,9 +159,9 @@ sequenceDiagram
   LUKS-encrypted NVMe when restoring 70B+ checkpoints). Across two H200 ConnectX-7 nodes with
   `/run/snapshotd` on `emptyDir: { medium: Memory }`: at 6.0 GB, in-transit only ran at 23.7 Gbit/s
   (2.05 s pull, 2.09 s same-node restore) vs full encryption at 16.5 Gbit/s (7.98 s pull incl. seal,
-  4.68 s restore incl. 2.55 s decrypt); at 68.7 GB (64 GiB), in-transit only ran at 27.0 Gbit/s
-  (20.42 s pull, 23.89 s restore) vs full encryption at 26.0 Gbit/s (72.65 s pull incl. 51.5 s seal,
-  55.46 s restore incl. 29.78 s decrypt).
+  4.68 s restore incl. 2.55 s decrypt); at 68.7 GB (64 GiB), in-transit only ran at 26.2 Gbit/s
+  (21.04 s pull, 23.61 s restore) vs full encryption at 26.0 Gbit/s (53.97 s pull incl. 32.8 s seal,
+  43.44 s restore incl. 18.91 s decrypt).
 - A node pulls or captures a revision once; pods of the same revision starting together wait on
   that pull or capture instead of duplicating work.
 - Each daemon prewarms `--transfer-lanes` (default 2) RDMA lanes at startup and auto-selects active
