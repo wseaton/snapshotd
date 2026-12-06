@@ -1,6 +1,6 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 images:
-- digest: sha256:13fbbd0424df8874a8771d399bbfa730b6b386a0ceb5d6c84be724b60d5457d9
+- digest: sha256:38ccb9c135d8bf610b45fdd37120ac04b5b8fec39a8340d84a135a7b2e7959a3
   name: ghcr.io/wseaton/snapshotd/snapshotd
   newName: ghcr.io/wseaton/snapshotd/snapshotd
