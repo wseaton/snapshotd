@@ -1,0 +1,1185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>snapshotd · inspect</title>
+<style>
+  :root {
+    color-scheme: light;
+    --paper: #efede6;
+    --surface: #fbfaf6;
+    --sunk: #e5e2d8;
+    --ink: #2c2b27;
+    --ink-2: #57554c;
+    --ink-3: #78766c;
+    --rule: #d8d4c8;
+    --rule-hard: #b0ac9f;
+    --green: #23704c;
+    --amber: #86591a;
+    --blue: #335a91;
+    --violet: #624e8a;
+    --red: #9b3535;
+    --hi: #faf0c2;
+    --bar: #3a3934;
+    --bar-ink: #efede6;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: "Public Sans", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --paper: #181816;
+    --surface: #21211e;
+    --sunk: #131311;
+    --ink: #dcd9ce;
+    --ink-2: #a9a699;
+    --ink-3: #868377;
+    --rule: #35342e;
+    --rule-hard: #56534b;
+    --green: #6fc292;
+    --amber: #d2a358;
+    --blue: #8fb0dd;
+    --violet: #b09bd6;
+    --red: #df7d7d;
+    --hi: #3a351f;
+    --bar: #2b2b27;
+    --bar-ink: #dcd9ce;
+  }
+
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .sheet {
+    width: min(calc(100% - 28px), 84rem);
+    margin: 18px auto 32px;
+    border: 1px solid var(--rule-hard);
+    border-radius: 7px;
+    overflow: hidden;
+    background: var(--surface);
+  }
+
+  /* Top chrome bar matching snapshotd docs */
+  .bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    padding: 0 16px;
+    min-height: 42px;
+    background: var(--bar);
+    color: var(--bar-ink);
+    border-bottom: 1px solid var(--rule-hard);
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.04em;
+  }
+  .wordmark {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 13px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    font-weight: 600;
+  }
+  .logo { width: 30px; height: 20px; flex: none; }
+  .logo-w { fill: currentColor; }
+  .logo-e { fill: #6fc292; }
+  .bar-path {
+    color: color-mix(in srgb, var(--bar-ink) 70%, transparent);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 42vw;
+  }
+  .bar-actions {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .bar button {
+    font: inherit;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: inherit;
+    background: transparent;
+    border: 1px solid color-mix(in srgb, var(--bar-ink) 32%, transparent);
+    padding: 3px 8px;
+    border-radius: 3px;
+    cursor: pointer;
+  }
+  .bar button:hover { border-color: var(--bar-ink); }
+  .live-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #6fc292;
+    margin-right: 4px;
+    vertical-align: middle;
+  }
+
+  /* Navigation strip */
+  .nav {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 16px;
+    background: var(--sunk);
+    border-bottom: 1px solid var(--rule);
+    overflow-x: auto;
+  }
+  .nav button {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 9px 12px 7px;
+    color: var(--ink-2);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .nav button:hover { color: var(--ink); }
+  .nav button.active {
+    color: var(--ink);
+    border-bottom-color: var(--ink);
+    font-weight: 600;
+  }
+
+  /* Panels */
+  .panel { border-bottom: 1px solid var(--rule); }
+  .panel:last-child { border-bottom: 0; }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    padding: 7px 16px;
+    background: var(--sunk);
+    border-bottom: 1px solid var(--rule);
+    color: var(--ink-2);
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+  }
+  .panel-head .sub {
+    letter-spacing: 0.03em;
+    text-transform: none;
+    color: var(--ink-3);
+    margin-left: 8px;
+  }
+  .panel-body { padding: 14px 16px; background: var(--surface); }
+
+  /* Inline spec strip (replaces KPI cards) */
+  .spec-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(160px, 1fr));
+    border-bottom: 1px solid var(--rule);
+    background: var(--surface);
+  }
+  @media (max-width: 860px) { .spec-strip { grid-template-columns: repeat(2, 1fr); } }
+  .spec-cell {
+    padding: 11px 16px;
+    border-right: 1px solid var(--rule);
+  }
+  .spec-cell:last-child { border-right: 0; }
+  .spec-k {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+  }
+  .spec-v {
+    font-family: var(--mono);
+    font-size: 18px;
+    font-weight: 600;
+    margin: 2px 0;
+  }
+  .spec-d {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-2);
+  }
+
+  /* Proportional bar */
+  .bar-row { padding: 11px 16px; background: var(--surface); border-bottom: 1px solid var(--rule); }
+  .stack-bar {
+    display: flex;
+    height: 10px;
+    background: var(--sunk);
+    border: 1px solid var(--rule);
+    overflow: hidden;
+  }
+  .stack-seg { height: 100%; }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+    margin-top: 7px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-2);
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 8px; height: 8px; display: inline-block; flex: none; }
+
+  .notice {
+    padding: 7px 16px;
+    background: var(--hi);
+    border-bottom: 1px solid var(--rule);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink);
+  }
+  .notice b { text-transform: uppercase; letter-spacing: 0.06em; margin-right: 6px; color: var(--amber); }
+
+  /* Controls */
+  .ctrl {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .ctrl button {
+    font: inherit;
+    font-size: 10px;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    background: var(--surface);
+    color: var(--ink-2);
+    border: 1px solid var(--rule-hard);
+    border-radius: 3px;
+    padding: 2px 7px;
+    cursor: pointer;
+  }
+  .ctrl button:hover { color: var(--ink); border-color: var(--ink); }
+  .ctrl button.active { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+  input[type="search"] {
+    font-family: var(--mono);
+    font-size: 11px;
+    background: var(--surface);
+    color: var(--ink);
+    border: 1px solid var(--rule-hard);
+    border-radius: 3px;
+    padding: 2px 7px;
+    width: 150px;
+  }
+  input[type="search"]:focus { outline: 1px solid var(--blue); border-color: var(--blue); }
+
+  /* Tables matching .catalog */
+  table { width: 100%; border-collapse: collapse; background: var(--surface); }
+  th {
+    text-align: left;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--rule-hard);
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 400;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    white-space: nowrap;
+  }
+  td {
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--rule);
+    vertical-align: middle;
+  }
+  tbody tr:last-child td { border-bottom: 0; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover { background: var(--hi); }
+  tr.selected { background: var(--hi); }
+  tr.selected td:first-child { box-shadow: inset 3px 0 0 var(--ink); }
+
+  .mono { font-family: var(--mono); font-size: 11.5px; }
+  .num { text-align: right; font-family: var(--mono); font-size: 11.5px; white-space: nowrap; }
+  .muted { color: var(--ink-3); }
+  .truncate { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Crisp restrained tags */
+  .tag {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    padding: 0 5px;
+    border: 1px solid var(--rule-hard);
+    border-radius: 2px;
+    color: var(--ink-2);
+    line-height: 1.55;
+  }
+  .tag.host { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 45%, transparent); }
+  .tag.gpu { color: var(--green); border-color: color-mix(in srgb, var(--green) 45%, transparent); }
+  .tag.shared { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 45%, transparent); }
+
+  /* Split layout */
+  .split {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    border-bottom: 1px solid var(--rule);
+  }
+  .split > div:first-child { border-right: 1px solid var(--rule); }
+  @media (max-width: 980px) {
+    .split { grid-template-columns: 1fr; }
+    .split > div:first-child { border-right: 0; border-bottom: 1px solid var(--rule); }
+  }
+
+  /* GPU list */
+  .gpu-row {
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .gpu-row:last-child { border-bottom: 0; }
+  .gpu-row.highlight { background: color-mix(in srgb, var(--hi) 55%, var(--surface)); }
+  .gpu-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .gpu-sub {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-3);
+    margin-top: 2px;
+  }
+  .meter {
+    height: 5px;
+    background: var(--sunk);
+    border: 1px solid var(--rule);
+    margin: 6px 0;
+  }
+  .meter-fill { height: 100%; background: var(--green); }
+  .gpu-proc {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    padding: 4px 8px;
+    margin-top: 4px;
+    border: 1px solid var(--rule);
+    background: var(--surface);
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .gpu-proc:hover, .gpu-proc.selected { background: var(--hi); border-color: var(--rule-hard); }
+
+  .inline-bar {
+    display: inline-block;
+    width: 64px;
+    height: 5px;
+    background: var(--sunk);
+    vertical-align: middle;
+    margin-left: 8px;
+  }
+  .inline-bar > span { display: block; height: 100%; }
+
+  /* Treemap */
+  .treemap-wrap {
+    position: relative;
+    width: 100%;
+    height: 440px;
+    background: var(--sunk);
+    border: 1px solid var(--rule-hard);
+  }
+  .tm-node {
+    position: absolute;
+    border: 1px solid var(--surface);
+    padding: 4px 6px;
+    overflow: hidden;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .tm-node:hover { outline: 2px solid var(--ink); outline-offset: -2px; z-index: 2; }
+  .tm-label {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    color: #fff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tm-size { font-family: var(--mono); font-size: 10px; color: rgba(255,255,255,.88); }
+
+  /* Timeline */
+  .gantt-row {
+    display: grid;
+    grid-template-columns: 180px 1fr 84px;
+    gap: 10px;
+    align-items: center;
+    padding: 5px 0;
+    border-bottom: 1px solid var(--rule);
+  }
+  .gantt-row:last-child { border-bottom: 0; }
+  .gantt-track { position: relative; height: 16px; background: var(--sunk); border: 1px solid var(--rule); }
+  .gantt-bar { position: absolute; top: 1px; height: 12px; min-width: 2px; }
+
+  pre {
+    margin: 0;
+    padding: 10px 12px;
+    background: var(--sunk);
+    border: 1px solid var(--rule);
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.45;
+    overflow-x: auto;
+    max-height: 300px;
+    color: var(--ink);
+  }
+
+  .delta-pos { color: var(--red); }
+  .delta-neg { color: var(--green); }
+  .empty { padding: 36px 16px; text-align: center; color: var(--ink-3); font-family: var(--mono); font-size: 12px; }
+
+  .drop-overlay {
+    position: fixed;
+    inset: 0;
+    background: color-mix(in srgb, var(--paper) 90%, transparent);
+    border: 2px dashed var(--ink);
+    display: none;
+    place-items: center;
+    z-index: 100;
+    font-family: var(--mono);
+    font-size: 14px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .drop-overlay.show { display: grid; }
+</style>
+</head>
+<body>
+<div class="drop-overlay" id="dropOverlay">Drop snapshotd inspect JSON report</div>
+
+<div class="sheet">
+  <header class="bar">
+    <span class="wordmark">
+      <svg class="logo" viewBox="5 21 90 58" aria-hidden="true">
+        <defs>
+          <mask id="lwb" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+            <path d="M38.00 56.93L26.95 76.06A27 27 0 0 1 7.90 56.93L30.00 56.93Z" fill="#fff" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
+            <path d="M30.00 56.93L7.90 56.93A27 27 0 0 1 14.95 30.86L26.00 50.00Z" fill="#fff" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
+            <path d="M26.00 50.00L14.95 30.86A27 27 0 0 1 41.05 23.94L30.00 43.07Z" fill="#fff" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
+            <path d="M30.00 43.07L41.05 23.94A27 27 0 0 1 60.10 43.07L38.00 43.07Z" fill="#fff" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
+            <path d="M38.00 43.07L60.10 43.07A27 27 0 0 1 53.05 69.14L42.00 50.00Z" fill="#fff" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
+            <path d="M42.00 50.00L53.05 69.14A27 27 0 0 1 26.95 76.06L38.00 56.93Z" fill="#fff" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
+          </mask>
+          <mask id="leb" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+            <path d="M66.00 58.00L85.14 69.05A27 27 0 0 0 92.06 42.95L72.93 54.00Z" fill="#fff" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
+            <path d="M72.93 54.00L92.06 42.95A27 27 0 0 0 72.93 23.90L72.93 46.00Z" fill="#fff" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
+            <path d="M72.93 46.00L72.93 23.90A27 27 0 0 0 46.86 30.95L66.00 42.00Z" fill="#fff" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
+            <path d="M66.00 42.00L46.86 30.95A27 27 0 0 0 39.94 57.05L59.07 46.00Z" fill="#fff" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
+            <path d="M59.07 46.00L39.94 57.05A27 27 0 0 0 59.07 76.10L59.07 54.00Z" fill="#fff" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
+            <path d="M59.07 54.00L59.07 76.10A27 27 0 0 0 85.14 69.05L66.00 58.00Z" fill="#fff" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
+          </mask>
+          <mask id="lws" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+            <rect width="100" height="100" fill="#fff"/>
+            <path d="M36.8 50a29.2 29.2 0 1 0 58.4 0a29.2 29.2 0 1 0 -58.4 0Z" fill="#000"/>
+            <rect x="0" width="48.9" height="100" fill="#fff"/>
+          </mask>
+          <mask id="les" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+            <rect width="100" height="100" fill="#fff"/>
+            <path d="M4.8 50a29.2 29.2 0 1 0 58.4 0a29.2 29.2 0 1 0 -58.4 0Z" fill="#000"/>
+            <rect x="51.1" width="48.9" height="100" fill="#fff"/>
+          </mask>
+        </defs>
+        <g mask="url(#lws)"><rect width="100" height="100" class="logo-w" mask="url(#lwb)"/></g>
+        <g mask="url(#les)"><rect width="100" height="100" class="logo-e" mask="url(#leb)"/></g>
+      </svg>
+      snapshotd
+    </span>
+    <span class="bar-path" id="sourcePath">inspect</span>
+    <span id="liveBadge" style="display:none"><span class="live-dot"></span>live</span>
+    <div class="bar-actions">
+      <input type="file" id="fileInput" accept=".json" style="display:none">
+      <input type="file" id="diffInput" accept=".json" style="display:none">
+      <button onclick="document.getElementById('fileInput').click()">open</button>
+      <button onclick="document.getElementById('diffInput').click()">diff</button>
+      <button onclick="exportJson()">export</button>
+      <button id="themeBtn" onclick="toggleTheme()">dark</button>
+    </div>
+  </header>
+
+  <main id="app">
+    <div class="empty">Loading snapshot report...</div>
+  </main>
+</div>
+
+<script id="embedded-report" type="application/json">__EMBEDDED_REPORT_JSON__</script>
+<script>
+let REPORT = null;
+let DIFF_REPORT = null;
+let LIVE_MODE = false;
+let ACTIVE_TAB = 'split';
+let SELECTED_PID = null;
+let DETAIL_TAB = 'vmas';
+let PROC_FILTER = 'all';
+let PROC_SEARCH = '';
+let TM_DOMAIN = 'all';
+let TM_ZOOM_PID = null;
+let LAST_PROBE = null;
+
+function applyTheme(t) {
+  if (t === 'dark') document.documentElement.dataset.theme = 'dark';
+  else delete document.documentElement.dataset.theme;
+  document.getElementById('themeBtn').textContent = t === 'dark' ? 'light' : 'dark';
+}
+function toggleTheme() {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  applyTheme(next);
+  try { localStorage.setItem('snapshotd-theme', next); } catch (_) {}
+}
+(function initTheme() {
+  let saved = null;
+  try { saved = localStorage.getItem('snapshotd-theme'); } catch (_) {}
+  if (!saved && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) saved = 'dark';
+  applyTheme(saved === 'dark' ? 'dark' : 'light');
+})();
+
+function fmtBytes(n) {
+  if (n == null || isNaN(n)) return '0 B';
+  const sign = n < 0 ? '-' : '';
+  let v = Math.abs(n);
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return sign + (i === 0 ? v.toFixed(0) : v.toFixed(v >= 100 ? 1 : 2)) + ' ' + units[i];
+}
+function fmtDelta(n) { return !n ? '0 B' : (n > 0 ? '+' : '') + fmtBytes(n); }
+function fmtHex(n) { return '0x' + Number(n || 0).toString(16); }
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function catColor(domain, category) {
+  if (domain === 'gpu' || category === 'cuda-checkpoint' || category === 'nvidia-device') return 'var(--green)';
+  if (domain === 'shared' || category === 'shared-memory') return 'var(--violet)';
+  if (category === 'dirty-library' || category === 'library-bss' || category === 'file') return 'var(--amber)';
+  if (category === 'heap' || category === 'stack' || category === 'thread-stack') return '#4b6c94';
+  if (category === 'glibc-arena' || category === 'allocator-arena') return '#3f7680';
+  if (category === 'jit-code') return 'var(--red)';
+  return 'var(--blue)';
+}
+
+async function init() {
+  const embeddedEl = document.getElementById('embedded-report');
+  const raw = embeddedEl ? embeddedEl.textContent.trim() : '';
+  if (raw && raw.startsWith('{')) {
+    try {
+      REPORT = JSON.parse(raw);
+      selectInitialPid();
+      render();
+      return;
+    } catch (e) { console.error('Failed to parse embedded report', e); }
+  }
+  try {
+    const res = await fetch('/api/report');
+    if (res.ok) {
+      REPORT = await res.json();
+      try {
+        const h = await fetch('/api/health');
+        if (h.ok) LIVE_MODE = !!(await h.json()).live;
+      } catch (_) {}
+      selectInitialPid();
+      render();
+      return;
+    }
+  } catch (_) {}
+  document.getElementById('app').innerHTML =
+    '<div class="empty">No snapshot report loaded. Drop a <code>snapshotd inspect --export</code> JSON file here or click <b>open</b>.</div>';
+}
+
+function selectInitialPid() {
+  if (!REPORT || !REPORT.processes.length) { SELECTED_PID = null; return; }
+  const pick = REPORT.processes.find(p => p.is_cuda) || REPORT.processes[0];
+  SELECTED_PID = pick.pid;
+  LAST_PROBE = null;
+}
+
+function render() {
+  if (!REPORT) return;
+  const env = REPORT.meta.environment || {};
+  const metaBits = [REPORT.source_path];
+  if (REPORT.meta.image_id) metaBits.push('id ' + REPORT.meta.image_id.slice(0, 8));
+  if (env.driver) metaBits.push('driver ' + env.driver);
+  if (env.kernel) metaBits.push('kernel ' + env.kernel);
+  document.getElementById('sourcePath').textContent = metaBits.filter(Boolean).join(' · ');
+  document.getElementById('liveBadge').style.display = LIVE_MODE ? 'inline' : 'none';
+
+  const s = REPORT.summary;
+  const totalBar = Math.max(1,
+    s.host_anon_bytes + s.host_heap_stack_bytes + s.gpu_staged_bytes +
+    s.shared_memory_bytes + s.dirty_library_bytes + s.file_backed_bytes +
+    s.ghost_file_bytes + s.criu_metadata_bytes
+  );
+  const segs = [
+    { label: 'host anon', bytes: s.host_anon_bytes, color: 'var(--blue)' },
+    { label: 'heap & stack', bytes: s.host_heap_stack_bytes, color: '#4b6c94' },
+    { label: 'gpu staged', bytes: s.gpu_staged_bytes, color: 'var(--green)' },
+    { label: 'shared memory', bytes: s.shared_memory_bytes, color: 'var(--violet)' },
+    { label: 'libraries & files', bytes: s.dirty_library_bytes + s.file_backed_bytes, color: 'var(--amber)' },
+    { label: 'criu meta & ghost', bytes: s.criu_metadata_bytes + s.ghost_file_bytes, color: 'var(--ink-3)' },
+  ].filter(x => x.bytes > 0);
+
+  const notices = (REPORT.health.warnings || [])
+    .map(w => `<div class="notice"><b>note</b>${esc(w)}</div>`).join('');
+
+  const tabs = [
+    ['split', 'Host / GPU'],
+    ['treemap', 'Memory Map'],
+    ['timeline', 'Timeline'],
+    ['files', 'Files & Mounts'],
+    ['diff', DIFF_REPORT ? 'Diff*' : 'Diff'],
+    ['health', 'Logs'],
+  ];
+
+  let body = '';
+  if (ACTIVE_TAB === 'split') body = renderSplitView();
+  else if (ACTIVE_TAB === 'treemap') body = renderTreemapView();
+  else if (ACTIVE_TAB === 'timeline') body = renderTimelineView();
+  else if (ACTIVE_TAB === 'files') body = renderFilesView();
+  else if (ACTIVE_TAB === 'diff') body = renderDiffView();
+  else if (ACTIVE_TAB === 'health') body = renderHealthView();
+
+  document.getElementById('app').innerHTML = `
+    <div class="spec-strip">
+      <div class="spec-cell">
+        <div class="spec-k">Dumped VMAs</div>
+        <div class="spec-v">${fmtBytes(s.total_dumped_vma_bytes)}</div>
+        <div class="spec-d">disk ${fmtBytes(s.total_disk_bytes)} · ${s.host_process_count} procs / ${s.total_thread_count} thr</div>
+      </div>
+      <div class="spec-cell">
+        <div class="spec-k">Host Memory</div>
+        <div class="spec-v" style="color:var(--blue)">${fmtBytes(s.host_dumped_bytes)}</div>
+        <div class="spec-d">${s.host_process_count - s.cuda_process_count} host-only · libs ${fmtBytes(s.dirty_library_bytes)}</div>
+      </div>
+      <div class="spec-cell">
+        <div class="spec-k">GPU / CUDA State</div>
+        <div class="spec-v" style="color:var(--green)">${fmtBytes(s.gpu_dumped_bytes)}</div>
+        <div class="spec-d">${REPORT.gpus.length} GPU · ${s.cuda_process_count} CUDA procs · VRAM ${fmtBytes(s.total_pre_checkpoint_vram_bytes)}</div>
+      </div>
+      <div class="spec-cell">
+        <div class="spec-k">Shared Memory</div>
+        <div class="spec-v" style="color:var(--violet)">${fmtBytes(s.shared_memory_bytes)}</div>
+        <div class="spec-d">/dev/shm ${fmtBytes(s.shm_dir_bytes)} · cuInterpose ${REPORT.shared_memory.cuda_shared_allocations.length}</div>
+      </div>
+    </div>
+
+    <div class="bar-row">
+      <div class="stack-bar">
+        ${segs.map(seg => `<div class="stack-seg" style="width:${(seg.bytes / totalBar * 100).toFixed(3)}%;background:${seg.color}" title="${esc(seg.label)}: ${fmtBytes(seg.bytes)}"></div>`).join('')}
+      </div>
+      <div class="legend">
+        ${segs.map(seg => `<span class="legend-item"><span class="swatch" style="background:${seg.color}"></span>${esc(seg.label)} ${fmtBytes(seg.bytes)} (${(seg.bytes / totalBar * 100).toFixed(1)}%)</span>`).join('')}
+      </div>
+    </div>
+
+    ${notices}
+
+    <nav class="nav">
+      ${tabs.map(([id, label]) => `<button class="${ACTIVE_TAB === id ? 'active' : ''}" onclick="setTab('${id}')">${label}</button>`).join('')}
+    </nav>
+
+    ${body}
+  `;
+}
+
+function setTab(id) { ACTIVE_TAB = id; render(); }
+function selectPid(pid) { SELECTED_PID = pid; LAST_PROBE = null; render(); }
+function setDetailTab(t) { DETAIL_TAB = t; render(); }
+function setProcFilter(f) { PROC_FILTER = f; render(); }
+function setProcSearch(val) { PROC_SEARCH = val; render(); }
+
+function buildTreeOrder(procs) {
+  const byPid = new Map(procs.map(p => [p.pid, p]));
+  const children = new Map();
+  const roots = [];
+  for (const p of procs) {
+    if (byPid.has(p.ppid) && p.ppid !== p.pid) {
+      if (!children.has(p.ppid)) children.set(p.ppid, []);
+      children.get(p.ppid).push(p);
+    } else roots.push(p);
+  }
+  const out = [];
+  (function walk(p, depth) {
+    out.push({ proc: p, depth });
+    for (const c of (children.get(p.pid) || [])) walk(c, depth + 1);
+  })(roots[0] || { pid: -1 }, 0);
+  if (roots.length > 1) {
+    out.length = 0;
+    const walk2 = (p, d) => { out.push({ proc: p, depth: d }); for (const c of (children.get(p.pid) || [])) walk2(c, d + 1); };
+    for (const r of roots) walk2(r, 0);
+  }
+  return out.filter(x => x.proc && x.proc.pid >= 0);
+}
+
+function renderSplitView() {
+  const ordered = buildTreeOrder(REPORT.processes).filter(({ proc }) => {
+    if (PROC_FILTER === 'host' && proc.is_cuda) return false;
+    if (PROC_FILTER === 'cuda' && !proc.is_cuda) return false;
+    if (PROC_SEARCH) {
+      const q = PROC_SEARCH.toLowerCase();
+      return String(proc.pid).includes(q) || proc.comm.toLowerCase().includes(q) || proc.cmdline.toLowerCase().includes(q);
+    }
+    return true;
+  });
+
+  const hostRows = ordered.map(({ proc, depth }) => {
+    const sel = proc.pid === SELECTED_PID ? 'selected' : '';
+    const indent = '&nbsp;'.repeat(depth * 3) + (depth > 0 ? '└ ' : '');
+    const badge = proc.is_cuda ? '<span class="tag gpu">cuda</span>' : '<span class="tag host">host</span>';
+    return `
+      <tr class="clickable ${sel}" onclick="selectPid(${proc.pid})">
+        <td class="mono">${proc.pid}</td>
+        <td><span class="mono muted">${indent}</span><b>${esc(proc.comm)}</b> ${badge}</td>
+        <td class="num muted">${proc.thread_count}</td>
+        <td class="num">${fmtBytes(proc.host.host_dumped_bytes)}</td>
+        <td class="num" style="color:${proc.host.gpu_dumped_bytes ? 'var(--green)' : 'var(--ink-3)'}">${proc.host.gpu_dumped_bytes ? fmtBytes(proc.host.gpu_dumped_bytes) : '—'}</td>
+        <td class="num muted">${proc.host.fds.length}</td>
+      </tr>`;
+  }).join('');
+
+  const gpuRows = REPORT.gpus.length ? REPORT.gpus.map(g => {
+    const hasSel = g.attached_processes.some(a => a.pid === SELECTED_PID);
+    const pct = g.total_vram_bytes > 0 ? Math.min(100, g.used_vram_bytes / g.total_vram_bytes * 100) : 0;
+    const procs = g.attached_processes.length
+      ? g.attached_processes.map(a => `
+          <div class="gpu-proc ${a.pid === SELECTED_PID ? 'selected' : ''}" onclick="selectPid(${a.pid})">
+            <span>pid ${a.pid} · ${esc(a.comm)} <span class="muted">(staged ${fmtBytes(a.cuda_checkpoint_host_delta_bytes)})</span></span>
+            <span style="color:var(--green)">${fmtBytes(a.vram_bytes)}</span>
+          </div>`).join('')
+      : '<div class="gpu-sub">No per-process NVML attachments recorded</div>';
+    return `
+      <div class="gpu-row ${hasSel ? 'highlight' : ''}">
+        <div class="gpu-head">
+          <span><b class="mono">/dev/nvidia${g.minor}</b> <span class="muted">${esc(g.name)}</span></span>
+          ${g.cuinterpose_locked ? '<span class="tag shared">minor-locked</span>' : ''}
+        </div>
+        <div class="gpu-sub">${esc(g.uuid)}${g.pci_bus_id ? ' · ' + esc(g.pci_bus_id) : ''}</div>
+        ${g.total_vram_bytes ? `
+          <div class="meter"><div class="meter-fill" style="width:${pct.toFixed(1)}%"></div></div>
+          <div class="gpu-sub">pre-checkpoint VRAM ${fmtBytes(g.used_vram_bytes)} / ${fmtBytes(g.total_vram_bytes)}</div>
+        ` : ''}
+        ${procs}
+      </div>`;
+  }).join('') : '<div class="empty">No GPUs recorded in manifest.json or capture.json.</div>';
+
+  const cuAllocs = REPORT.shared_memory.cuda_shared_allocations || [];
+  const cuSection = cuAllocs.length ? `
+    <div class="panel-head" style="border-top:1px solid var(--rule)">cuInterpose shared allocations <span class="sub">${cuAllocs.length}</span></div>
+    <table>
+      <thead><tr><th>Kind</th><th>PIDs</th><th>Description</th><th class="num">Size</th></tr></thead>
+      <tbody>
+        ${cuAllocs.map(a => `
+          <tr>
+            <td><span class="tag shared">${esc(a.kind)}</span></td>
+            <td class="mono">${a.pids.map(p => `<a href="#" onclick="selectPid(${p});return false" style="color:var(--green);margin-right:6px">${p}</a>`).join('')}</td>
+            <td>${esc(a.description || '—')}</td>
+            <td class="num">${fmtBytes(a.size_bytes)}</td>
+          </tr>`).join('')}
+      </tbody>
+    </table>` : '';
+
+  const selected = REPORT.processes.find(p => p.pid === SELECTED_PID);
+  return `
+    <div class="split">
+      <div>
+        <div class="panel-head">
+          <span>Host process tree <span class="sub">${REPORT.processes.length}</span></span>
+          <span class="ctrl">
+            <button class="${PROC_FILTER==='all'?'active':''}" onclick="setProcFilter('all')">all</button>
+            <button class="${PROC_FILTER==='host'?'active':''}" onclick="setProcFilter('host')">host</button>
+            <button class="${PROC_FILTER==='cuda'?'active':''}" onclick="setProcFilter('cuda')">cuda</button>
+            <input type="search" placeholder="filter..." value="${esc(PROC_SEARCH)}" oninput="setProcSearch(this.value)">
+          </span>
+        </div>
+        <table>
+          <thead><tr><th>PID</th><th>Process</th><th class="num">Thr</th><th class="num">Host</th><th class="num">GPU</th><th class="num">FDs</th></tr></thead>
+          <tbody>${hostRows || '<tr><td colspan="6" class="empty">No matching processes</td></tr>'}</tbody>
+        </table>
+      </div>
+      <div>
+        <div class="panel-head">GPU topology &amp; CUDA bindings <span class="sub">${REPORT.gpus.length} device(s)</span></div>
+        ${gpuRows}
+        ${cuSection}
+      </div>
+    </div>
+    ${selected ? renderProcessDrawer(selected) : ''}
+  `;
+}
+
+function renderProcessDrawer(p) {
+  const maxVma = Math.max(1, ...p.host.vmas.map(v => v.dumped_bytes));
+  let content = '';
+  if (DETAIL_TAB === 'vmas') {
+    content = `
+      <table>
+        <thead><tr><th>Domain</th><th>Category</th><th>Range</th><th>Perms</th><th>Mapping</th><th class="num">Dumped</th><th class="num">Virtual</th>${LIVE_MODE ? '<th></th>' : ''}</tr></thead>
+        <tbody>
+          ${p.host.vmas.slice(0, 120).map(v => {
+            const pct = (v.dumped_bytes / maxVma * 100).toFixed(1);
+            const col = catColor(v.domain, v.category);
+            return `
+              <tr>
+                <td><span class="tag ${v.domain === 'gpu' ? 'gpu' : v.domain === 'shared' ? 'shared' : 'host'}">${esc(v.domain)}</span></td>
+                <td class="mono">${esc(v.category)}</td>
+                <td class="mono muted">${fmtHex(v.start)}–${fmtHex(v.end)}</td>
+                <td class="mono muted">${esc(v.perms)}</td>
+                <td class="mono truncate" title="${esc(v.path)}">${esc(v.path)}</td>
+                <td class="num">${fmtBytes(v.dumped_bytes)}<span class="inline-bar"><span style="width:${pct}%;background:${col}"></span></span></td>
+                <td class="num muted">${fmtBytes(v.virtual_bytes)}</td>
+                ${LIVE_MODE ? `<td><span class="ctrl"><button onclick="probeVma(${p.pid}, ${v.start}, ${v.end})">probe</button></span></td>` : ''}
+              </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+      ${LAST_PROBE && LAST_PROBE.pid === p.pid ? renderProbeBox(LAST_PROBE) : ''}`;
+  } else if (DETAIL_TAB === 'gpu') {
+    if (!p.gpu) {
+      content = `<div class="panel-body muted mono">PID ${p.pid} (${esc(p.comm)}) is a host-only process.</div>`;
+    } else {
+      const g = p.gpu;
+      content = `
+        <div class="spec-strip">
+          <div class="spec-cell"><div class="spec-k">Attribution</div><div class="spec-v" style="font-size:14px">${esc(g.attribution_source)}</div><div class="spec-d">host pid ${g.host_pid_at_capture ?? '—'}</div></div>
+          <div class="spec-cell"><div class="spec-k">Pre-Ckpt VRAM</div><div class="spec-v" style="font-size:14px;color:var(--green)">${fmtBytes(g.total_vram_bytes)}</div><div class="spec-d">${g.attachments.length} GPU attachment(s)</div></div>
+          <div class="spec-cell"><div class="spec-k">cuda-checkpoint Δ</div><div class="spec-v" style="font-size:14px;color:var(--green)">${fmtBytes(g.cuda_checkpoint_host_delta_bytes)}</div><div class="spec-d">${fmtBytes(g.host_anon_before_bytes)} → ${fmtBytes(g.host_anon_after_bytes)}</div></div>
+          <div class="spec-cell"><div class="spec-k">cuInterpose</div><div class="spec-v" style="font-size:14px">${g.cuinterpose_participant ? 'participant' : 'none'}</div><div class="spec-d">${g.nvidia_fds.length} /dev/nvidia* FDs</div></div>
+        </div>
+        ${g.nvidia_fds.length ? `<div class="panel-body mono">/dev/nvidia* FDs: ${g.nvidia_fds.map(esc).join(', ')}</div>` : ''}`;
+    }
+  } else {
+    content = `
+      <table>
+        <thead><tr><th>FD</th><th>Kind</th><th>Target</th></tr></thead>
+        <tbody>
+          ${p.host.fds.map(f => `
+            <tr>
+              <td class="mono">${f.fd}</td>
+              <td><span class="tag ${f.is_nvidia ? 'gpu' : ''}">${esc(f.kind)}</span></td>
+              <td class="mono" style="${f.is_nvidia ? 'color:var(--green)' : ''}">${esc(f.target)}</td>
+            </tr>`).join('') || '<tr><td colspan="3" class="empty">No FDs parsed</td></tr>'}
+        </tbody>
+      </table>`;
+  }
+
+  return `
+    <div class="panel">
+      <div class="panel-head">
+        <span>
+          PID ${p.pid} · ${esc(p.comm)}
+          <span class="sub">${esc(p.cmdline || p.exe)}</span>
+        </span>
+        <span class="ctrl">
+          <button class="${DETAIL_TAB==='vmas'?'active':''}" onclick="setDetailTab('vmas')">vmas (${p.host.vmas.length})</button>
+          <button class="${DETAIL_TAB==='gpu'?'active':''}" onclick="setDetailTab('gpu')">cuda</button>
+          <button class="${DETAIL_TAB==='fds'?'active':''}" onclick="setDetailTab('fds')">fds (${p.host.fds.length})</button>
+        </span>
+      </div>
+      ${content}
+    </div>`;
+}
+
+function renderProbeBox(pr) {
+  return `
+    <div class="panel-body" style="border-top:1px solid var(--rule)">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px" class="mono">
+        <span><b>${esc(pr.pages_file)}</b> @ ${fmtHex(pr.first_file_offset)} · sampled ${fmtBytes(pr.sampled_bytes)}/${fmtBytes(pr.dumped_bytes)} · zero ${(pr.zero_page_ratio*100).toFixed(1)}% · entropy ${pr.shannon_entropy.toFixed(2)} b/B</span>
+        <span class="ctrl"><button onclick="LAST_PROBE=null;render()">close</button></span>
+      </div>
+      ${pr.strings.length ? `<div class="mono muted" style="margin-bottom:8px">strings: ${pr.strings.slice(0, 10).map(esc).join(' | ')}</div>` : ''}
+      <pre>${esc(pr.hex_preview || '(all zero bytes)')}</pre>
+    </div>`;
+}
+
+async function probeVma(pid, start, end) {
+  try {
+    const res = await fetch(`/api/probe?pid=${pid}&start=${start}&end=${end}`);
+    if (!res.ok) throw new Error(await res.text());
+    LAST_PROBE = await res.json();
+    render();
+  } catch (e) { alert('Page probe failed: ' + e.message); }
+}
+
+function layoutTreemap(items, x, y, w, h) {
+  const total = items.reduce((a, b) => a + b.value, 0);
+  if (!total || !items.length) return [];
+  const sorted = [...items].sort((a, b) => b.value - a.value);
+  const rects = [];
+  (function slice(list, rx, ry, rw, rh, sum) {
+    if (!list.length || rw <= 0 || rh <= 0) return;
+    if (list.length === 1) { rects.push({ ...list[0], x: rx, y: ry, w: rw, h: rh }); return; }
+    let acc = 0, split = 0;
+    const half = sum / 2;
+    while (split < list.length - 1 && acc + list[split].value <= half) { acc += list[split].value; split++; }
+    if (acc === 0) { acc = list[0].value; split = 1; }
+    const ratio = acc / sum;
+    if (rw >= rh) {
+      const lw = rw * ratio;
+      slice(list.slice(0, split), rx, ry, lw, rh, acc);
+      slice(list.slice(split), rx + lw, ry, rw - lw, rh, sum - acc);
+    } else {
+      const lh = rh * ratio;
+      slice(list.slice(0, split), rx, ry, rw, lh, acc);
+      slice(list.slice(split), rx, ry + lh, rw, rh - lh, sum - acc);
+    }
+  })(sorted, x, y, w, h, total);
+  return rects;
+}
+
+function renderTreemapView() {
+  let items = [];
+  if (TM_ZOOM_PID == null) {
+    for (const p of REPORT.processes) {
+      const vmas = p.host.vmas.filter(v => TM_DOMAIN === 'all' || v.domain === TM_DOMAIN);
+      const val = vmas.reduce((a, v) => a + v.dumped_bytes, 0);
+      if (val > 0) {
+        const gpuShare = vmas.filter(v => v.domain === 'gpu').reduce((a, v) => a + v.dumped_bytes, 0);
+        items.push({
+          label: `pid ${p.pid} · ${p.comm}`,
+          value: val,
+          color: gpuShare > val * 0.4 ? 'var(--green)' : 'var(--blue)',
+          onclick: `TM_ZOOM_PID=${p.pid};render()`,
+        });
+      }
+    }
+  } else {
+    const p = REPORT.processes.find(x => x.pid === TM_ZOOM_PID);
+    if (p) {
+      for (const v of p.host.vmas) {
+        if ((TM_DOMAIN !== 'all' && v.domain !== TM_DOMAIN) || v.dumped_bytes <= 0) continue;
+        items.push({
+          label: `${v.category}: ${v.path}`,
+          value: v.dumped_bytes,
+          color: catColor(v.domain, v.category),
+          onclick: `SELECTED_PID=${p.pid};ACTIVE_TAB='split';DETAIL_TAB='vmas';render()`,
+        });
+      }
+    }
+  }
+  const rects = layoutTreemap(items, 0, 0, 100, 100);
+  const zoomProc = TM_ZOOM_PID != null ? REPORT.processes.find(x => x.pid === TM_ZOOM_PID) : null;
+  return `
+    <div class="panel">
+      <div class="panel-head">
+        <span>
+          Memory map
+          ${zoomProc ? `<span class="sub">pid ${zoomProc.pid} · ${esc(zoomProc.comm)}</span>` : '<span class="sub">click a process to zoom in</span>'}
+        </span>
+        <span class="ctrl">
+          ${zoomProc ? `<button onclick="TM_ZOOM_PID=null;render()">← all</button>` : ''}
+          ${['all','host','gpu','shared'].map(d => `<button class="${TM_DOMAIN===d?'active':''}" onclick="TM_DOMAIN='${d}';render()">${d}</button>`).join('')}
+        </span>
+      </div>
+      <div class="panel-body">
+        <div class="treemap-wrap">
+          ${rects.map(r => `
+            <div class="tm-node" style="left:${r.x}%;top:${r.y}%;width:${r.w}%;height:${r.h}%;background:${r.color}" onclick="${r.onclick}" title="${esc(r.label)} (${fmtBytes(r.value)})">
+              ${r.w > 7 && r.h > 7 ? `<div class="tm-label">${esc(r.label)}</div><div class="tm-size">${fmtBytes(r.value)}</div>` : ''}
+            </div>`).join('') || '<div class="empty">No dumped memory matches this filter.</div>'}
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderTimelineView() {
+  const phases = REPORT.timeline.phases || [];
+  const totalMs = Math.max(1, ...phases.map(p => p.start_ms + p.duration_ms));
+  const colors = ['var(--blue)', 'var(--violet)', 'var(--green)', 'var(--amber)', 'var(--ink-2)'];
+  const dump = REPORT.timeline.criu_dump_stats;
+  return `
+    <div class="panel">
+      <div class="panel-head">Capture phase timeline</div>
+      <div class="panel-body">
+        ${phases.length ? phases.map((p, i) => `
+          <div class="gantt-row">
+            <div class="mono">${esc(p.name)}</div>
+            <div class="gantt-track"><div class="gantt-bar" style="left:${(p.start_ms/totalMs*100).toFixed(2)}%;width:${(p.duration_ms/totalMs*100).toFixed(2)}%;background:${colors[i % colors.length]}"></div></div>
+            <div class="num">${p.duration_ms.toFixed(1)} ms</div>
+          </div>`).join('') : '<div class="muted mono">No capture phase timings recorded (requires capture.json).</div>'}
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-head">CRIU dump statistics (stats-dump)</div>
+      ${dump ? `
+        <div class="spec-strip">
+          <div class="spec-cell"><div class="spec-k">Freezing / Frozen</div><div class="spec-v" style="font-size:15px">${(dump.freezing_time_us/1000).toFixed(1)} / ${(dump.frozen_time_us/1000).toFixed(1)} ms</div></div>
+          <div class="spec-cell"><div class="spec-k">Memdump / Memwrite</div><div class="spec-v" style="font-size:15px">${(dump.memdump_time_us/1000).toFixed(1)} / ${(dump.memwrite_time_us/1000).toFixed(1)} ms</div></div>
+          <div class="spec-cell"><div class="spec-k">Pages Written</div><div class="spec-v" style="font-size:15px">${dump.pages_written.toLocaleString()}</div><div class="spec-d">${fmtBytes(dump.pages_written * 4096)}</div></div>
+          <div class="spec-cell"><div class="spec-k">Scanned / Lazy</div><div class="spec-v" style="font-size:15px">${dump.pages_scanned.toLocaleString()}</div><div class="spec-d">lazy ${dump.pages_lazy.toLocaleString()} · parent ${dump.pages_skipped_parent.toLocaleString()}</div></div>
+        </div>` : '<div class="panel-body muted mono">No stats-dump image present.</div>'}
+    </div>`;
+}
+
+function renderFilesView() {
+  return `
+    <div class="split">
+      <div>
+        <div class="panel-head">CRIU image files <span class="sub">${REPORT.files.length}</span></div>
+        <table>
+          <thead><tr><th>File</th><th>Kind</th><th class="num">Size</th></tr></thead>
+          <tbody>
+            ${REPORT.files.slice(0, 80).map(f => `
+              <tr><td class="mono">${esc(f.name)}</td><td><span class="tag">${esc(f.kind)}</span></td><td class="num">${fmtBytes(f.bytes)}</td></tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+      <div>
+        <div class="panel-head">/dev/shm files <span class="sub">${REPORT.shared_memory.shm_files.length}</span></div>
+        <table>
+          <thead><tr><th>Path</th><th class="num">Size</th></tr></thead>
+          <tbody>
+            ${REPORT.shared_memory.shm_files.map(f => `<tr><td class="mono">${esc(f.path)}</td><td class="num">${fmtBytes(f.bytes)}</td></tr>`).join('') || '<tr><td colspan="2" class="muted mono">None</td></tr>'}
+          </tbody>
+        </table>
+        <div class="panel-head" style="border-top:1px solid var(--rule)">Container mounts <span class="sub">${REPORT.mounts.length}</span></div>
+        <table>
+          <thead><tr><th>Mountpoint</th><th>Source</th><th>Options</th></tr></thead>
+          <tbody>
+            ${REPORT.mounts.slice(0, 40).map(m => `<tr><td class="mono">${esc(m.mountpoint)}</td><td class="mono">${esc(m.source)}</td><td class="mono truncate muted">${esc(m.options)}</td></tr>`).join('') || '<tr><td colspan="3" class="muted mono">None</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+function renderDiffView() {
+  if (!DIFF_REPORT) {
+    return `<div class="empty">Click <b>diff</b> in the top bar to load a second exported JSON report and compare Host &amp; GPU deltas.</div>`;
+  }
+  const a = REPORT, b = DIFF_REPORT;
+  const mapA = new Map(a.processes.map(p => [p.pid, p]));
+  const mapB = new Map(b.processes.map(p => [p.pid, p]));
+  const pids = [...new Set([...mapA.keys(), ...mapB.keys()])].sort((x, y) => x - y);
+  const rows = pids.map(pid => {
+    const pa = mapA.get(pid), pb = mapB.get(pid);
+    const hd = (pb?.host.host_dumped_bytes || 0) - (pa?.host.host_dumped_bytes || 0);
+    const gd = (pb?.host.gpu_dumped_bytes || 0) - (pa?.host.gpu_dumped_bytes || 0);
+    const td = (pb?.host.total_dumped_bytes || 0) - (pa?.host.total_dumped_bytes || 0);
+    const status = !pa ? 'added' : !pb ? 'removed' : td === 0 ? 'unchanged' : 'changed';
+    return { pid, comm: (pb || pa).comm, is_cuda: (pb || pa).is_cuda, status, hd, gd, td };
+  }).sort((x, y) => Math.abs(y.td) - Math.abs(x.td));
+
+  const dDisk = b.summary.total_disk_bytes - a.summary.total_disk_bytes;
+  const dHost = b.summary.host_dumped_bytes - a.summary.host_dumped_bytes;
+  const dGpu = b.summary.gpu_dumped_bytes - a.summary.gpu_dumped_bytes;
+  const dVram = b.summary.total_pre_checkpoint_vram_bytes - a.summary.total_pre_checkpoint_vram_bytes;
+  const cls = n => n > 0 ? 'delta-pos' : n < 0 ? 'delta-neg' : '';
+
+  return `
+    <div class="spec-strip">
+      <div class="spec-cell"><div class="spec-k">Disk Δ</div><div class="spec-v ${cls(dDisk)}">${fmtDelta(dDisk)}</div></div>
+      <div class="spec-cell"><div class="spec-k">Host Δ</div><div class="spec-v ${cls(dHost)}">${fmtDelta(dHost)}</div></div>
+      <div class="spec-cell"><div class="spec-k">GPU Staged Δ</div><div class="spec-v ${cls(dGpu)}">${fmtDelta(dGpu)}</div></div>
+      <div class="spec-cell"><div class="spec-k">Pre-Ckpt VRAM Δ</div><div class="spec-v ${cls(dVram)}">${fmtDelta(dVram)}</div></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <span>${esc(a.source_path)} → ${esc(b.source_path)}</span>
+        <span class="ctrl"><button onclick="DIFF_REPORT=null;render()">clear</button></span>
+      </div>
+      <table>
+        <thead><tr><th>PID</th><th>Process</th><th>Status</th><th class="num">Host Δ</th><th class="num">GPU Δ</th><th class="num">Total Δ</th></tr></thead>
+        <tbody>
+          ${rows.map(r => `
+            <tr>
+              <td class="mono">${r.pid}</td>
+              <td><b>${esc(r.comm)}</b> <span class="tag ${r.is_cuda ? 'gpu' : 'host'}">${r.is_cuda ? 'cuda' : 'host'}</span></td>
+              <td><span class="tag">${r.status}</span></td>
+              <td class="num ${cls(r.hd)}">${fmtDelta(r.hd)}</td>
+              <td class="num ${cls(r.gd)}">${fmtDelta(r.gd)}</td>
+              <td class="num ${cls(r.td)}"><b>${fmtDelta(r.td)}</b></td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+function renderHealthView() {
+  const h = REPORT.health;
+  return `
+    <div class="split">
+      <div>
+        <div class="panel-head">CRIU dump.log tail</div>
+        <div class="panel-body"><pre>${esc(h.dump_log_tail || '(not present)')}</pre></div>
+        <div class="panel-head" style="border-top:1px solid var(--rule)">server.log tail</div>
+        <div class="panel-body"><pre>${esc(h.server_log_tail || '(not present)')}</pre></div>
+      </div>
+      <div>
+        <div class="panel-head">Restore history <span class="sub">${h.restores.length}</span></div>
+        <div class="panel-body"><pre>${esc(h.restores.join('\n') || '(none)')}</pre></div>
+        <div class="panel-head" style="border-top:1px solid var(--rule)">Condemned images <span class="sub">${h.condemned.length}</span></div>
+        <div class="panel-body">
+          ${h.condemned.length ? h.condemned.map(c => `
+            <div style="margin-bottom:10px">
+              <div class="mono" style="color:var(--red);margin-bottom:4px">image ${esc(c.image_id)}</div>
+              <pre>${esc((c.summary + '\n' + c.restore_log_tail).trim())}</pre>
+            </div>`).join('') : '<div class="muted mono">None</div>'}
+        </div>
+      </div>
+    </div>`;
+}
+
+function exportJson() {
+  if (!REPORT) return;
+  const blob = new Blob([JSON.stringify(REPORT, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'snapshot-report.json';
+  a.click();
+}
+
+function loadJsonFile(file, isDiff) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const parsed = JSON.parse(reader.result);
+      if (isDiff) { DIFF_REPORT = parsed; ACTIVE_TAB = 'diff'; }
+      else { REPORT = parsed; LIVE_MODE = false; selectInitialPid(); }
+      render();
+    } catch (e) { alert('Invalid JSON report: ' + e.message); }
+  };
+  reader.readAsText(file);
+}
+
+document.getElementById('fileInput').addEventListener('change', e => {
+  if (e.target.files[0]) loadJsonFile(e.target.files[0], false);
+});
+document.getElementById('diffInput').addEventListener('change', e => {
+  if (e.target.files[0]) loadJsonFile(e.target.files[0], true);
+});
+window.addEventListener('dragover', e => { e.preventDefault(); document.getElementById('dropOverlay').classList.add('show'); });
+window.addEventListener('dragleave', e => { if (e.target === document.getElementById('dropOverlay')) document.getElementById('dropOverlay').classList.remove('show'); });
+window.addEventListener('drop', e => {
+  e.preventDefault();
+  document.getElementById('dropOverlay').classList.remove('show');
+  if (e.dataTransfer.files[0]) loadJsonFile(e.dataTransfer.files[0], false);
+});
+
+init();
+</script>
+</body>
+</html>

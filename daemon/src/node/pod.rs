@@ -13,6 +13,7 @@ use crate::cuda::{self, Driver, Gpu, GpuMap, GpuUuid};
 use crate::cuinterpose::{self, SharedMemory};
 use crate::encrypt::{self, StoreKey};
 use crate::metrics::Metrics;
+use crate::node::capture_meta::CaptureRecorder;
 use crate::node::criu;
 use crate::node::environment::Environment;
 use crate::node::layout::{CUINTERPOSE, IMAGE, TOOLS, WORK};
@@ -192,20 +193,34 @@ impl Pod {
         metrics: &Metrics,
     ) -> Result<()> {
         let started = Instant::now();
+        let mut recorder = CaptureRecorder::new(std::time::Instant::now());
         fs::create_dir_all(image.join("img"))
             .with_context(|| format!("create {}", image.display()))?;
+        let phase_start = std::time::Instant::now();
         step::run_observed(
             Step::VllmPrepare,
             metrics,
             control.prepare(self.options.prepare_mode, self.options.lifecycle_timeout()),
         )
         .await?;
+        recorder.record_phase("VllmPrepare", phase_start);
         drop(control);
         let server = self.init.child(root)?;
         let processes = self.cuda_processes(server).await?;
         shim.release().await?;
         if !processes.is_empty() {
+            let (gpus_for_meta, procs_for_meta, sock_dir) = (
+                self.gpus.clone(),
+                processes.clone(),
+                self.cuinterpose().socket_dir,
+            );
+            recorder = blocking(move || {
+                recorder.snapshot_pre_cuda(&gpus_for_meta, &procs_for_meta, &sock_dir);
+                Ok(recorder)
+            })
+            .await?;
             let (config, img, sharing) = (self.cuinterpose(), image.join("img"), processes.clone());
+            let phase_start = std::time::Instant::now();
             step::run_observed(
                 Step::CuinterposePrepare,
                 metrics,
@@ -222,17 +237,26 @@ impl Pod {
                 }),
             )
             .await?;
+            recorder.record_phase("CuinterposePrepare", phase_start);
             let lock = Duration::from_secs(self.options.cuda_lock_timeout_s);
+            let phase_start = std::time::Instant::now();
             step::run_observed(
                 Step::CudaCheckpoint,
                 metrics,
                 blocking(move || cuda::checkpoint_job(Driver::global()?, &processes, lock)),
             )
             .await?;
+            recorder.record_phase("CudaCheckpoint", phase_start);
+            recorder = blocking(move || {
+                recorder.snapshot_post_cuda();
+                Ok(recorder)
+            })
+            .await?;
         }
         self.mount(image, IMAGE).await?;
         fs::create_dir_all(self.init.root(WORK)).context("create the work directory")?;
         let log = self.init.root(&format!("{WORK}/dump.log"));
+        let phase_start = std::time::Instant::now();
         step::run_observed(Step::CriuDump, metrics, async {
             criu::run(
                 criu::command(self.init, "dump")
@@ -248,6 +272,8 @@ impl Pod {
                 .await
         })
         .await?;
+        recorder.record_phase("CriuDump", phase_start);
+        let phase_start = std::time::Instant::now();
         step::run_observed(Step::CopySharedMemoryOut, metrics, async {
             let class_owned = class.clone();
             let rev_owned = revision.clone();
@@ -259,6 +285,8 @@ impl Pod {
             Ok(())
         })
         .await?;
+        recorder.record_phase("CopySharedMemoryOut", phase_start);
+        recorder.save(image);
         Manifest {
             image: Some(ImageId::draw()),
             root,
