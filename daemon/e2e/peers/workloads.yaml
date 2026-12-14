@@ -10,10 +10,14 @@ spec:
     matchLabels: {app: near-far}
   template:
     metadata:
+      annotations:
+        snapshot.llm-d.ai/model-digest: none
       labels:
         app: near-far
         snapshot.llm-d.ai/workload: near-far
     spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
       terminationGracePeriodSeconds: 2
       affinity:
         nodeAffinity:
@@ -50,10 +54,14 @@ spec:
     matchLabels: {app: left}
   template:
     metadata:
+      annotations:
+        snapshot.llm-d.ai/model-digest: none
       labels:
         app: left
         snapshot.llm-d.ai/workload: left
     spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
       terminationGracePeriodSeconds: 2
       affinity:
         nodeAffinity:
@@ -90,10 +98,14 @@ spec:
     matchLabels: {app: right}
   template:
     metadata:
+      annotations:
+        snapshot.llm-d.ai/model-digest: none
       labels:
         app: right
         snapshot.llm-d.ai/workload: right
     spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
       terminationGracePeriodSeconds: 2
       affinity:
         nodeAffinity:

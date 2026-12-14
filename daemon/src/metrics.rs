@@ -2,9 +2,9 @@
 use std::convert::Infallible;
 use std::fmt::Write;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use http_body_util::Full;
@@ -207,7 +207,7 @@ fn subseconds() -> Histogram {
 
 pub struct Metrics {
     registry: Registry,
-    ready: AtomicBool,
+    reconciliation: Mutex<(bool, Instant)>,
     pods: Family<Served, Counter>,
     pod_failures: Family<Workload, Counter>,
     condemned_images: Family<Workload, Counter>,
@@ -243,7 +243,7 @@ impl Default for Metrics {
     fn default() -> Self {
         let mut metrics = Self {
             registry: Registry::with_prefix("snapshotd"),
-            ready: AtomicBool::new(false),
+            reconciliation: Mutex::new((false, Instant::now())),
             pods: Family::default(),
             pod_failures: Family::default(),
             condemned_images: Family::default(),
@@ -429,11 +429,15 @@ impl Drop for LaneBusyGuard {
 
 impl Metrics {
     pub fn set_ready(&self, ready: bool) {
-        self.ready.store(ready, Ordering::Release);
+        if let Ok(mut state) = self.reconciliation.lock() {
+            *state = (ready, Instant::now());
+        }
     }
 
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.reconciliation
+            .lock()
+            .is_ok_and(|state| state.0 && state.1.elapsed() < Duration::from_secs(60))
     }
 
     pub fn in_flight(&self, state: InFlightState) -> InFlightGuard<'_> {
@@ -625,7 +629,21 @@ impl Metrics {
                     format!("{error:#}\n"),
                 ),
             },
-            "/healthz" => (StatusCode::OK, "text/plain", "ok\n".to_string()),
+            "/healthz" => {
+                if self
+                    .reconciliation
+                    .lock()
+                    .is_ok_and(|state| state.1.elapsed() < Duration::from_secs(120))
+                {
+                    (StatusCode::OK, "text/plain", "ok\n".to_string())
+                } else {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "text/plain",
+                        "reconciliation stalled\n".to_string(),
+                    )
+                }
+            }
             "/readyz" => {
                 if self.is_ready() {
                     (StatusCode::OK, "text/plain", "ok\n".to_string())
@@ -819,5 +837,22 @@ mod tests {
         ] {
             assert!(text.contains(line), "no {line:?} in:\n{text}");
         }
+    }
+
+    #[test]
+    fn reconciliation_health_expires_and_failures_remove_readiness() {
+        let metrics = Metrics::default();
+        metrics.set_ready(true);
+        *metrics.reconciliation.lock().unwrap() = (
+            true,
+            std::time::Instant::now() - std::time::Duration::from_secs(121),
+        );
+        assert_eq!(metrics.route("/readyz").0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(metrics.route("/healthz").0, StatusCode::SERVICE_UNAVAILABLE);
+        metrics.set_ready(false);
+        assert_eq!(metrics.route("/readyz").0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(metrics.route("/healthz").0, StatusCode::OK);
+        metrics.set_ready(true);
+        assert_eq!(metrics.route("/readyz").0, StatusCode::OK);
     }
 }

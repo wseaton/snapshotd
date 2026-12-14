@@ -1,0 +1,25 @@
+# Bind in a job namespace to the orchestrator ServiceAccount; no default grant.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: snapshotd-timeslice-operator
+rules:
+  - apiGroups: ["snapshot.llm-d.ai"]
+    resources: ["timeslicejobs/snapshot", "timeslicejobs/restore"]
+    verbs: ["update"]
+  - apiGroups: ["snapshot.llm-d.ai"]
+    resources: ["timeslicejobs/operations"]
+    verbs: ["get"]
+  - apiGroups: ["snapshot.llm-d.ai"]
+    resources: ["timeslicejobs"]
+    verbs: ["list"]
+---
+# Optional cluster-wide grant for node accelerator inventory.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: snapshotd-timeslice-node-reader
+rules:
+  - apiGroups: ["snapshot.llm-d.ai"]
+    resources: ["timeslicenodes"]
+    verbs: ["get"]

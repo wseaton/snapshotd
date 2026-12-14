@@ -18,6 +18,7 @@ spec:
             - --store-dir=/store
             - --tools-dir=/tools
             - --min-free-gib=1
+            - --max-checkpoint-gib=1
           env:
             - name: SNAPSHOTD_CLASSES_FILE
               value: /etc/snapshotd/classes/classes.json

@@ -5,12 +5,13 @@
 #   daemon/e2e/disaggregated.sh
 #
 # Prefill and decode pods carry the same workload label and the same revision. It checks that
-# each role is checkpointed and restored from its own checkpoint, that a template change in one
-# role starts a revision both roles capture again, and that the pods of a multi-pod group cold
-# boot instead of restoring alone.
+# each role captures its own checkpoint, replacement pods with identical inputs restore,
+# different leader addresses cold boot, a template change captures a new revision, and
+# multi-pod groups cold boot instead of restoring alone.
 #
 # Environment:
 #   CLUSTER  kind cluster to use, created if missing (default snapshotd-e2e-disaggregated)
+#   SKIP_BUILD  1: use the existing local test image (default 0)
 #   KEEP     1: leave the cluster and its pods behind (default 0)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -26,7 +27,7 @@ finish() { [ "${KEEP:-0}" = 1 ] || kind delete cluster --name "$CLUSTER"; }
 
 grep -qx "$CLUSTER" <<<"$(kind get clusters)" || kind create cluster --name "$CLUSTER" --wait 180s
 trap finish EXIT
-docker build --load -t "$IMAGE" --target e2e -f images/snapshotd/Dockerfile .
+[ "${SKIP_BUILD:-0}" = 1 ] || docker build --load -t "$IMAGE" --target e2e -f images/snapshotd/Dockerfile .
 kind load docker-image "$IMAGE" --name "$CLUSTER"
 k apply --server-side \
   -f "https://github.com/kubernetes-sigs/lws/releases/download/$LWS_VERSION/manifests.yaml"
@@ -64,12 +65,26 @@ addresses() { k get pods -l "$1" -o jsonpath='{range .items[*]}{.status.podIP}{"
 info() { k -n snapshotd exec ds/snapshotd -c snapshotd -- stand-in info "$1:50051"; }
 published() { log | grep -c "checkpoint published on this node image=/store/default/$1/" || true; }
 
-# Every pod of role $1 is a restore of process $2.
-all_restores_of() {
-  for address in $(addresses "$(selector "$1")"); do
+# LWS supplies a different hostname and LWS_LEADER_ADDRESS to each ordinal.
+# Ordinal zero matches the captured inputs; additional ordinals must cold boot.
+check_processes() {
+  local role=$1 expected=$2 pod address got
+  while read -r pod address; do
     got=$(info "$address")
-    [ "$got" = "$2" ] || fail "$1 pod $address is not a restore of its role's first pod: $got"
-  done
+    [[ $got == *" Running" ]] || fail "$role $pod is not running"
+    if [[ $pod == *-0 ]]; then
+      [ "$got" = "$expected" ] || fail "$role ordinal zero did not restore its matching checkpoint: $got"
+    else
+      [ "$got" != "$expected" ] || fail "$role $pod restored a checkpoint with another leader address"
+    fi
+  done < <(k get pods -l "$(selector "$role")" -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.podIP}{"\n"}{end}')
+}
+
+replace_first() {
+  local role=$1 pod
+  pod=$(k get pods -l "$(selector "$role")" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -- '-0$')
+  k delete pod "$pod" --wait=true
+  settle "$role" 2
 }
 
 settle prefill 1
@@ -88,9 +103,13 @@ scale prefill 2
 scale decode 2
 settle prefill 2
 settle decode 2
-all_restores_of prefill "$prefill"
-all_restores_of decode "$decode"
-echo "each role's second pod is a restore of that role's first"
+check_processes prefill "$prefill"
+check_processes decode "$decode"
+replace_first prefill
+replace_first decode
+check_processes prefill "$prefill"
+check_processes decode "$decode"
+echo "matching replacements restore their role; different leader addresses cold boot"
 
 # A change to decode alone is a new revision of the whole set, which both roles capture again.
 scale prefill 1
@@ -112,7 +131,7 @@ prefill2=$(info "$(addresses "$(selector prefill)")")
 [ "$prefill2" != "$prefill" ] || fail "prefill of the new revision came up as the old process"
 scale prefill 2
 settle prefill 2 "$second"
-all_restores_of prefill "$prefill2"
+check_processes prefill "$prefill2"
 echo "revision $second captured both roles again and restores from its own checkpoints"
 
 # Two pods of one group hold different ranks: each cold boots and none is checkpointed.

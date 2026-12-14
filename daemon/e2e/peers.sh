@@ -15,6 +15,7 @@
 #
 # Environment:
 #   CLUSTER  kind cluster to use, created if missing (default snapshotd-e2e-peers)
+#   SKIP_BUILD  1: use the existing local test image (default 0)
 #   KEEP     1: leave the cluster and its pods behind (default 0)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -53,7 +54,7 @@ pulled_from() { log "$1" | grep "pulled the checkpoint from a peer" | grep -c "p
 
 grep -qx "$CLUSTER" <<<"$(kind get clusters)" || kind create cluster --name "$CLUSTER" --config daemon/e2e/peers/kind.yaml --wait 180s
 trap finish EXIT
-docker build --load -t "$IMAGE" --target e2e-peers -f images/snapshotd/Dockerfile .
+[ "${SKIP_BUILD:-0}" = 1 ] || docker build --load -t "$IMAGE" --target e2e-peers -f images/snapshotd/Dockerfile .
 kind load docker-image "$IMAGE" --name "$CLUSTER"
 
 FAR=$(node 1) NEAR=$(node 2) HOME_NODE=$(node 3)
@@ -73,6 +74,8 @@ k -n snapshotd create secret generic snapshotd-peers-tls \
   --from-file="$certs/ca.crt" --from-file="$certs/tls.crt" --from-file="$certs/tls.key" \
   --dry-run=client -o yaml | k apply -f -
 k apply -k daemon/e2e/peers
+k apply -k daemon/e2e/access
+k apply -f daemon/e2e/peers/transfer.yaml
 k apply -f daemon/e2e/peers/workloads.yaml
 k -n snapshotd rollout status ds/snapshotd --timeout=240s
 for n in "$FAR" "$NEAR" "$HOME_NODE"; do
@@ -110,9 +113,34 @@ got=$(code -H "$(bearer default default snapshotd-peers)")
 [ "$got" = 403 ] || fail "another ServiceAccount got $got"
 got=$(code -H "$(bearer snapshotd snapshotd https://kubernetes.default.svc.cluster.local)")
 [ "$got" = 401 ] || fail "a daemon's token for another audience got $got"
-got=$(code -H "$(bearer snapshotd snapshotd snapshotd-peers)")
-[ "$got" = 200 ] || fail "a daemon's token got $got"
-echo "the proxy answers a daemon and nobody else"
+# The proxy and backend independently authenticate. Passing the proxy alone
+# must not reveal checkpoint metadata or authorize an upgrade.
+transport=$(bearer snapshotd snapshotd snapshotd-peers)
+backend="x-snapshotd-authorization: ${transport#Authorization: }"
+got=$(code -H "$transport")
+[ "$got" = 401 ] || fail "a proxy-authorized caller without backend credentials got $got"
+for upgrade in no yes; do
+  headers=(-H "Accept: application/json")
+  if [ "$upgrade" = yes ]; then headers+=(-H 'Connection: upgrade' -H 'Upgrade: snapshotd-transfer/1'); fi
+  denied=$(bearer default default snapshotd-peers)
+  got=$(code "${headers[@]}" -H "$transport" -H "x-snapshotd-authorization: ${denied#Authorization: }")
+  [ "$got" = 403 ] || fail "a caller without transfer permission got $got (upgrade=$upgrade)"
+  wrong=$(bearer snapshotd snapshotd https://kubernetes.default.svc.cluster.local)
+  got=$(code "${headers[@]}" -H "$transport" -H "x-snapshotd-authorization: ${wrong#Authorization: }")
+  [ "$got" = 401 ] || fail "the backend accepted a wrong-audience token: $got"
+  saved_url=$url
+  url="https://$(daemon_ip "$FAR"):8443/v1/checkpoints/ungranted/near-far/$hash"
+  got=$(code "${headers[@]}" -H "$transport" -H "$backend")
+  url=$saved_url
+  [ "$got" = 403 ] || fail "a caller without a grant in the target namespace got $got"
+done
+got=$(code -H "$transport" -H "$backend")
+[ "$got" = 200 ] || fail "an authorized daemon's token got $got"
+k delete rolebinding snapshotd-checkpoint-transfer >/dev/null
+got=$(code -H "$transport" -H "$backend")
+k apply -f daemon/e2e/peers/transfer.yaml >/dev/null
+[ "$got" = 403 ] || fail "revoking the namespace transfer grant still returned $got"
+echo "proxy and backend enforce audience, workload permissions, namespace isolation and revocation"
 
 # Two revisions that start on different nodes and then each need the other's node: the two
 # daemons pull from each other at the same time. One server starts prepared for its checkpoint.

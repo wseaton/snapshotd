@@ -64,6 +64,117 @@ Both e2e scripts run in CI. The stand-in
 serves vLLM's checkpoint RPCs and HTTP routes and an instance ID drawn at start, which tells a
 restore from a boot.
 
+## Authorize a workload
+
+The daemon verifies the pod UID and its controller chain through the Kubernetes API, then
+asks a SubjectAccessReview whether the pod's ServiceAccount may `get` the namespaced
+`checkpoints.snapshot.llm-d.ai` resource named after that workload. No CRD is required.
+The daemon manifests grant identity lookup and review permissions, but grant no workload
+checkpoint access by default. Without an explicit allow, or if the API cannot be reached within
+10 seconds, the pod cold boots without reading or creating a checkpoint.
+
+For example, explicitly authorize the example Deployment in `snapshot-bench`:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: snapshot-serve-checkpoints
+  namespace: snapshot-bench
+rules:
+  - apiGroups: [snapshot.llm-d.ai]
+    resources: [checkpoints]
+    resourceNames: [snapshot-serve]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: snapshot-serve-checkpoints
+  namespace: snapshot-bench
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: snapshot-serve-checkpoints
+subjects:
+  - kind: ServiceAccount
+    name: default
+    namespace: snapshot-bench
+```
+
+Use a dedicated workload ServiceAccount in production. Restrict pod creation, ServiceAccount
+selection, owner references and checkpoint opt-in through admission policy: a user who can run
+arbitrary pods as an authorized ServiceAccount is inside that account's trust boundary.
+The shipped `snapshotd-checkpoint-reader` ClusterRole can alternatively be bound within a
+namespace when access to all its workloads is intentional.
+
+Checkpoints record their source controller UID, ServiceAccount, namespace and complete revision.
+All must match on restore, including after a peer pull. Unowned pods share only with the same
+ServiceAccount and revision. Unknown controller kinds cold boot; the supported kinds are Pod,
+ReplicaSet, StatefulSet, LeaderWorkerSet, Deployment, DaemonSet, Job, CronJob and DisaggregatedSet.
+
+Checkpoints also carry a versioned workload fingerprint: the running container's resolved
+SHA-256 image identity, init container image identities, container arguments/environment,
+volume and security configuration, immutable configuration contents, and the declared model
+digest. The daemon checks the API Pod UID and container ID against the CRI container and PID
+before computing it. It waits up to ten seconds for kubelet to publish a new container ID,
+then rechecks the running container to reject restarts during that wait. Tags alone never
+establish image identity. A mismatch, missing fingerprint,
+or unavailable input causes a cold boot; it does not overwrite another fingerprint's checkpoint.
+Use a new rollout revision to capture changed inputs.
+
+Checkpointable pod templates must set `automountServiceAccountToken: false` and
+`enableServiceLinks: false`. Dynamic environment/downward-API projections and rotating tokens
+are refused. This release supports one application container per pod; init containers are
+included in the fingerprint. ConfigMap and Secret references must resolve to objects with
+`immutable: true`; their contents and UID are hashed, while raw values are never written to
+the manifest. Bind `snapshotd-immutable-input-reader` in the workload namespace only if needed,
+or grant `get` on specific ConfigMap/Secret names with a custom Role. The node's default role
+does not grant Secret access.
+
+Set `snapshot.llm-d.ai/model-digest: sha256:<64 lowercase hex digits>` on the pod template to
+the content digest of its model artifact, or `none` when there are no external model artifacts.
+External artifact mounts must be read-only; raw block devices are refused. The daemon does
+**not** hash model files or prove a PVC immutable. Publish content-addressed model artifacts,
+keep them immutable for the pod/checkpoint lifetime, and use admission policy to enforce the
+annotation and configuration immutability from creation. A read-only mount alone does not
+prevent another writer from changing the backing storage. Models downloaded at runtime need
+the same pinned artifact contract. Do not label a mutable model `none`.
+
+**Upgrade:** old checkpoints without an attestation or valid fingerprint are refused. Drain the affected workload,
+remove its old revision directory from each store, and restart its pods to capture a fresh image.
+Controller-derived keys may differ from old workload labels, particularly for KServe.
+Restart existing workload pods when upgrading so they receive the protected mounts.
+
+Tools and images are mounted recursively read-only before workloads can see them. CRIU dump
+inherits a directory descriptor opened by the daemon for writing staging files; restore uses
+the read-only image mount. This requires Linux `mount_setattr` support (5.12+).
+
+## Recovery and health
+
+Each startup/checkpoint/restore operation gets a shim lease. `--operation-timeout-s`
+(default 5400) bounds the full operation, including waiting for a revision or operation slot.
+The shim independently expires the lease. If the daemon disconnects during startup or capture,
+its `--daemon-wait-s` grace period (30 seconds by default) ends in a container restart.
+A replacement daemon restarts an interrupted operation rather than guessing which process to resume.
+Already-serving workloads keep serving when the daemon disconnects.
+
+The shim accepts only a peer outside the workload PID namespace, and the daemon verifies that
+its peer is the container init. Upgrade daemon and shim together and restart workload pods;
+a legacy shim without the lease protocol cannot participate in a new capture/restore operation.
+
+Shim RPCs time out after 10 seconds. Subcommands time out after 900 seconds and their process
+groups are killed on timeout or task cancellation. Peer transfer control I/O and NIXL progress
+have 60-second idle bounds, and a transfer has a 900-second overall bound. Kernel I/O and GPU
+library calls cannot always be interrupted immediately; filesystem quotas and container restart
+remain necessary safeguards.
+
+The daemon revisits running sandboxes so container restarts are handled even when the sandbox
+ID is unchanged. `/readyz` requires successful discovery within 60 seconds; `/healthz` fails if
+reconciliation has not progressed for 120 seconds. API/runtime discovery failures remove readiness
+without immediately failing liveness. Deployment manifests include startup, readiness and liveness
+probes. Store scanning runs separately from reconciliation.
+
 ## gRPC or HTTP
 
 The daemon drives vLLM's checkpoint lifecycle over one of two transports:
@@ -94,8 +205,8 @@ For each pod on its node with the workload label:
    `--condemn-after` (2) pods in a row fail to restore is removed, and the next pod pulls or
    captures another ([Limits](@/limits.md#what-an-orchestrator-still-has-to-add)).
 
-It writes nothing to the Kubernetes API. Its one read is its own node's labels, for
-`--topology-levels`.
+It reads pods and their controllers, creates SubjectAccessReviews, and optionally reads its
+own node's topology labels. It does not create workload controllers or custom resources.
 
 ## Revisions, roles and groups
 
@@ -103,7 +214,7 @@ A checkpoint is keyed by namespace, workload, role, group member and revision:
 
 | Part | From | Default label |
 | --- | --- | --- |
-| workload | `--label` | `snapshot.llm-d.ai/workload` |
+| workload | verified template controller name; `--label` for unowned pods | `snapshot.llm-d.ai/workload` remains the opt-in |
 | role | `--role-label` | `disaggregatedset.x-k8s.io/role` |
 | member, only in groups of more than one pod | `--member-label`, `--group-size-annotation` | `leaderworkerset.sigs.k8s.io/worker-index`, `.../size` |
 | revision, first label present | `--revision-label` | `disaggregatedset.x-k8s.io/revision`, `leaderworkerset.sigs.k8s.io/template-revision-hash`, `pod-template-hash` |
@@ -141,7 +252,11 @@ sequenceDiagram
 
 - Daemons listen on localhost. Peers reach them through kube-rbac-proxy over TLS 1.3
   (`TLS_AES_256_GCM_SHA384`), which checks a projected token (pod-bound, 10 minutes, audience
-  `snapshotd-peers`) against the `snapshotd-peers` ClusterRole.
+  `snapshotd-peers`) against the `snapshotd-peers` ClusterRole. The daemon independently reviews the token and requires `get` on
+  `checkpoints/transfer.snapshot.llm-d.ai`, named after the workload in its namespace,
+  before returning either metadata or checkpoint bytes. The URL grant alone is insufficient.
+  Authentication/authorization outages fail closed. The proxy must preserve the
+  `x-snapshotd-authorization` header; the daemon validates its bearer token directly.
 - Peer TLS prefers FIPS-approved ML-KEM hybrid key exchange (`SecP384r1MLKEM1024`,
   `SecP256r1MLKEM768`, plus `X25519MLKEM768` when OpenSSL FIPS mode is off), falling back to
   `secp384r1`, and can be overridden with `--peer-tls-groups` (`SNAPSHOTD_PEER_TLS_GROUPS`).
@@ -168,6 +283,13 @@ sequenceDiagram
   InfiniBand ports in `UCX_NET_DEVICES` when unset (`--auto-ib-devices`, default on). A daemon with
   no free lane answers busy; two daemons refusing each other back off by address. Peer pulls write
   through a tmpfs fast path when the store is RAM-backed.
+
+Bind the unbound `snapshotd-checkpoint-transfer` ClusterRole using a **RoleBinding in each
+workload namespace** to the daemon ServiceAccount (`snapshotd/snapshotd`). For narrower access,
+use a Role with `resources: ["checkpoints/transfer"]`, `verbs: ["get"]` and
+`resourceNames: ["<workload>"]`. No namespace transfer grants ship in the production overlays.
+The receiver still checks workload identity and fingerprints before publishing a transferred
+checkpoint. Legacy or unbound manifests are not advertised or sent.
 
 ### Choosing a peer
 
@@ -203,7 +325,7 @@ of the template, so part of the revision. A class the node lacks means cold boot
 - `dir`: where revisions go. Mount a PVC on the DaemonSet for any StorageClass.
 - `min_free_gib`: minimum free space required on the filesystem (CLI default `256`, JSON default `0`).
 - `store_limit_gib`: total GiB cap across all namespaces in the class (`0` for unlimited; default `0`).
-- `namespace_limit_gib`: per-namespace GiB cap (CLI default `512`, `0` for unlimited).
+- `namespace_limit_gib`: per-namespace GiB cap including in-flight reservations (CLI default `512`, `0` for unlimited).
 - `retain_hours`: remove a revision no pod has started for this long (CLI default `168`, `0` for unlimited).
 
 When a capture, peer pull, publish, or periodic sweep would exceed `namespace_limit_gib`,
@@ -212,7 +334,19 @@ any revision with an active `incoming-*` staging directory) until the limit is m
 checkpoint still cannot fit (for example, a single image larger than its quota, or an oversized
 `/dev/shm` copy), the checkpoint is refused or dropped and the pod cold-boots cleanly.
 
-A class on a volume every node mounts holds one copy; nodes find it there without pulling.
+`--max-checkpoint-gib` (default 64) is reserved before each capture or peer pull. Set it to an
+upper bound appropriate for your workload and namespace quota. Concurrent operations share a
+reservation ledger, including classes on the same filesystem. If a reservation cannot fit, the
+workload cold boots. `--max-operations` (default 2) bounds simultaneous node capture/restore work.
+Incoming peers must declare file sizes within the reservation; chunks cannot exceed those sizes.
+Capture directories are checked every second and before publication. These checks can overshoot
+between polls: use filesystem/project quotas for a hard disk limit.
+
+Retention skips checkpoints used by a capture, restore or outgoing transfer. At startup, the
+daemon removes abandoned `incoming-*`, `stale-*` and `condemning-*` directories. Store roots are
+mode 0700. Class directories must not overlap, and each directory has one daemon owner enforced
+by a filesystem lock. For a shared PVC, give each node a separate directory and use peer transfers;
+concurrent writers to the same class directory are now refused.
 
 ## Metrics and probes
 

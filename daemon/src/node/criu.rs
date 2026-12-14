@@ -1,7 +1,8 @@
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::process::Command;
 use tracing::warn;
 
@@ -32,6 +33,22 @@ pub fn command(init: HostPid, action: &str) -> Command {
     command
 }
 
+/// CRIU writes through the node's directory fd, while the donor sees only the
+/// read-only mount. The descriptor is inherited only by this command's child.
+pub fn dump_directory(command: &mut Command, image: &Path) -> Result<()> {
+    let directory = fs::File::open(image).context("open CRIU dump directory")?;
+    command.args(["-D", &format!("/proc/self/fd/{}", directory.as_raw_fd())]);
+    // SAFETY: fcntl is async-signal-safe; the closure owns the directory across
+    // spawn. Clearing CLOEXEC affects only the forked child's descriptor flags.
+    unsafe {
+        command.pre_exec(move || {
+            rustix::io::fcntl_setfd(&directory, rustix::io::FdFlags::empty())
+                .map_err(std::io::Error::from)
+        });
+    }
+    Ok(())
+}
+
 pub async fn run(command: &mut Command, what: &str, log: &Path) -> Result<()> {
     let outcome = process::run(command, what).await;
     if outcome.is_err() {
@@ -59,6 +76,24 @@ fn errors(log: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use crate::node::criu::errors;
+
+    #[tokio::test]
+    async fn dump_directory_survives_exec_without_changing_the_workload_mount() {
+        let dir = std::env::temp_dir().join(format!("snapshotd-dump-fd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", "printf image > \"$2/pages.img\"", "sh"]);
+        super::dump_directory(&mut command, &dir).unwrap();
+        let output = command.output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read(dir.join("pages.img")).unwrap(), b"image");
+        drop(command);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_log_is_cut_down_to_its_errors() {

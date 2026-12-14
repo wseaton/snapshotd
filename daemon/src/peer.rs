@@ -24,7 +24,10 @@ use crate::lanes::Lanes;
 use crate::metrics::{Direction, Metrics, PeerOutcome};
 use crate::node::environment::Environment;
 use crate::node::manifest::{ImageId, Manifest};
-use crate::store::{Class, Classes, RevisionKey, RevisionStore, directory_bytes};
+use crate::store::{
+    ActiveRevision, Attestation, Class, Classes, Reservation, RevisionKey, RevisionStore,
+    directory_bytes,
+};
 use crate::topology::{Candidate, Place, nearest_first};
 use crate::transfer::{self, Endpoint, Pool};
 use crate::tunnel::{self, Holder, Identity, Refusal, Status, TlsMinVersion, Tunnel, Work};
@@ -32,7 +35,7 @@ use crate::tunnel::{self, Holder, Identity, Refusal, Status, TlsMinVersion, Tunn
 const BUSY_RETRY: Duration = Duration::from_secs(2);
 
 #[derive(clap::Args)]
-#[group(id = "peers")]
+#[group(id = "peer-options")]
 pub struct Args {
     /// Name and port that resolve to the kube-rbac-proxy of every node's
     /// daemon. Without it, checkpoints stay on the node that took them.
@@ -144,6 +147,7 @@ async fn place_of(node: &str, levels: &[String]) -> Result<Place> {
 }
 
 pub struct Peers {
+    api: kube::Client,
     name: String,
     own_ip: IpAddr,
     identity: Identity,
@@ -190,7 +194,14 @@ impl Peers {
             _ => Place::default(),
         };
         let init_metrics = Arc::clone(&metrics);
+        anyhow::ensure!(
+            args.peer_listen.ip().is_loopback(),
+            "peer backend must listen on loopback behind the TLS proxy"
+        );
         let peers = Arc::new(Self {
+            api: kube::Client::try_default()
+                .await
+                .context("peer authorization requires Kubernetes API credentials")?,
             name: name.clone(),
             own_ip,
             identity: Identity {
@@ -236,21 +247,53 @@ impl Peers {
     }
 }
 
+fn transferable(manifest: &Manifest, revision: &RevisionKey) -> bool {
+    manifest.attestation.as_ref().is_some_and(|identity| {
+        identity.namespace == revision.namespace()
+            && identity.revision == revision.to_string()
+            && identity
+                .fingerprint
+                .as_ref()
+                .is_some_and(|fingerprint| fingerprint.valid())
+    })
+}
+
+#[tonic::async_trait]
 impl Holder for Peers {
+    async fn authorize(
+        &self,
+        token: &str,
+        revision: &RevisionKey,
+    ) -> Result<(), hyper::StatusCode> {
+        use crate::access::{self, AccessError};
+        let outcome = async {
+            let subject = access::authenticate(&self.api, token, "snapshotd-peers").await?;
+            access::require(&self.api, &subject, access::permission(revision.namespace(), "checkpoints", Some("transfer"), Some(revision.workload().name()), "get")).await?;
+            tracing::debug!(caller = %subject.user, %revision, "authorized peer checkpoint request");
+            Ok::<_, AccessError>(())
+        }.await;
+        outcome.map_err(|error| {
+            tracing::warn!(security = "peer-access-denied", %revision, %error, "peer checkpoint request refused");
+            match error { AccessError::Authentication(_) => hyper::StatusCode::UNAUTHORIZED,
+                AccessError::Forbidden => hyper::StatusCode::FORBIDDEN, _ => hyper::StatusCode::SERVICE_UNAVAILABLE }
+        })
+    }
     fn status(&self, revision: &RevisionKey) -> Status {
         let image = self.classes.image_of(revision);
         let manifest = image.as_deref().and_then(|image| match Manifest::load(image) {
-            Ok(manifest) => Some(manifest),
+            Ok(manifest) if transferable(&manifest, revision) => Some(manifest),
+            Ok(_) => None,
             Err(error) => {
                 debug!(%revision, error = %format_args!("{error:#}"), "the held manifest is unreadable");
                 None
             }
         });
+        let held = manifest.is_some();
         let (environment, id) = manifest
             .map(|manifest| (manifest.environment, manifest.image))
             .unwrap_or_default();
         Status {
-            held: image.is_some(),
+            held,
             free_lanes: self.turns.available_permits(),
             place: self.place.clone(),
             environment,
@@ -268,9 +311,13 @@ impl Holder for Peers {
                 .peer_transfer(Direction::Send, PeerOutcome::NoImage, 0);
             Refusal::NoImage
         })?;
-        let sealed = Manifest::load(&image)
-            .ok()
-            .is_some_and(|manifest| manifest.encryption_key_id.is_some());
+        let active = ActiveRevision::pin(image.parent().ok_or(Refusal::NoImage)?)
+            .map_err(|_| Refusal::Busy)?;
+        let manifest = Manifest::load(&image).map_err(|_| Refusal::NoImage)?;
+        if !transferable(&manifest, revision) {
+            return Err(Refusal::NoImage);
+        }
+        let sealed = manifest.encryption_key_id.is_some();
         let turn = Arc::clone(&self.turns).try_acquire_owned().map_err(|_| {
             self.metrics
                 .peer_transfer(Direction::Send, PeerOutcome::Busy, 0);
@@ -283,6 +330,7 @@ impl Holder for Peers {
             if sealed { self.store_key.clone() } else { None },
         );
         Ok(Box::new(move |tunnel: Tunnel| {
+            let _active = active;
             let _turn = turn;
             let _busy = metrics.peer_lane_busy();
             let start = std::time::Instant::now();
@@ -382,10 +430,12 @@ impl Peers {
         self: &Arc<Self>,
         class_name: &str,
         class: &Class,
-        revision: &RevisionKey,
         store: &RevisionStore,
         condemned: &BTreeSet<ImageId>,
+        expected: &Attestation,
+        reservation: &Arc<Reservation>,
     ) -> Result<Option<SocketAddr>> {
+        let revision = store.revision();
         let deadline = Instant::now() + self.busy_timeout;
         loop {
             let holders = self.holders(revision, condemned).await;
@@ -402,20 +452,23 @@ impl Peers {
                     let staging = store.staging_dir().to_path_buf();
                     let transfers = self.transfers.clone();
                     let metrics = Arc::clone(&self.metrics);
+                    let max_bytes = Some(reservation.bytes());
+                    let keep_reservation = Arc::clone(reservation);
                     let receive = move |tunnel: Tunnel| {
                         let _busy = metrics.peer_lane_busy();
                         transfers.run(move |endpoint| {
+                            let _reservation = keep_reservation;
                             let Tunnel { socket, key } = tunnel;
-                            let endpoint = Some(endpoint);
                             transfer::receive_over(
                                 socket,
                                 &staging,
-                                true,
-                                false,
-                                None,
-                                endpoint,
-                                key.as_ref(),
-                                None,
+                                transfer::ReceiveOptions {
+                                    direct: true,
+                                    max_bytes,
+                                    endpoint: Some(endpoint),
+                                    key: key.as_ref(),
+                                    ..Default::default()
+                                },
                             )
                             .map(drop)
                         })
@@ -429,6 +482,22 @@ impl Peers {
                     );
                     match tunnel::ask(peer, &self.identity, revision, receive).await {
                         Ok(Ok(())) => {
+                            let refusal = match Manifest::load(store.staging_dir()) {
+                                Ok(manifest) => manifest.identity_refusal(expected),
+                                Err(error) => {
+                                    Some(format!("cannot verify peer checkpoint: {error:#}"))
+                                }
+                            };
+                            if let Some(reason) = refusal {
+                                warn!(security = "foreign-checkpoint", %peer, %reason, "discarded peer checkpoint");
+                                store.clear_staging()?;
+                                self.metrics.peer_transfer(
+                                    Direction::Receive,
+                                    PeerOutcome::Failed,
+                                    0,
+                                );
+                                continue;
+                            }
                             let staging = store.staging_dir().to_path_buf();
                             let store_key = self.store_key.clone();
                             let prepared = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -526,6 +595,7 @@ impl Peers {
                                     return Ok(None);
                                 }
                             }
+                            reservation.check(store.staging_dir())?;
                             match store.publish_pulled(&self.environment, condemned)? {
                                 None => {
                                     let bytes = directory_bytes(&store.image_dir());

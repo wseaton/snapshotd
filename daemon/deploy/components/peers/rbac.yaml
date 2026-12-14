@@ -32,3 +32,13 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: snapshotd
+---
+# Bind this with a RoleBinding in each namespace whose checkpoints may travel.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: snapshotd-checkpoint-transfer
+rules:
+  - apiGroups: ["snapshot.llm-d.ai"]
+    resources: ["checkpoints/transfer"]
+    verbs: ["get"]

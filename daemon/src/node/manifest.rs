@@ -15,6 +15,7 @@ use crate::cuda::Gpu;
 use crate::cuinterpose;
 use crate::node::environment::Environment;
 use crate::node::process::PodPid;
+use crate::store::Attestation;
 
 /// Names one checkpoint, drawn when it is taken. A recapture of the same
 /// revision gets a new one.
@@ -59,6 +60,9 @@ impl<'de> Deserialize<'de> for ImageId {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
+    /// Missing in legacy images, which must not be restored into a new pod.
+    #[serde(default)]
+    pub attestation: Option<Attestation>,
     /// `None` in a manifest written before images were named.
     #[serde(default)]
     pub image: Option<ImageId>,
@@ -88,6 +92,22 @@ pub enum Refusal {
 }
 
 impl Manifest {
+    pub fn identity_refusal(&self, expected: &Attestation) -> Option<String> {
+        if !expected.fingerprint.as_ref().is_some_and(|f| f.valid()) {
+            return Some("expected workload has no valid immutable fingerprint".to_string());
+        }
+        match &self.attestation {
+            Some(actual) if actual.fingerprint != expected.fingerprint => {
+                Some("checkpoint immutable workload fingerprint differs or is missing".to_string())
+            }
+            Some(actual) if actual.same_principal(expected) => None,
+            Some(_) => {
+                Some("checkpoint revision, controller or ServiceAccount differs".to_string())
+            }
+            None => Some("checkpoint has no workload attestation".to_string()),
+        }
+    }
+
     pub fn path(image: &Path) -> PathBuf {
         image.join("manifest.json")
     }
@@ -225,6 +245,7 @@ mod tests {
 
     fn manifest(minors: &[u32]) -> Manifest {
         Manifest {
+            attestation: None,
             image: Some(ID.parse().unwrap()),
             root: PodPid(57),
             gpus: gpus(minors),
@@ -232,6 +253,89 @@ mod tests {
             environment: Some(environment()),
             encryption_key_id: None,
         }
+    }
+
+    #[test]
+    fn only_the_same_revision_and_principal_can_restore_an_attested_image() {
+        use crate::store::{Attestation, Owner};
+        let expected = Attestation {
+            fingerprint: Some(crate::node::fingerprint::Fingerprint {
+                format: 1,
+                image: format!("sha256:{}", "a".repeat(64)),
+                configuration: format!("sha256:{}", "b".repeat(64)),
+                model: "none".into(),
+            }),
+            namespace: "serving".into(),
+            pod: "replica-a".into(),
+            uid: "pod-a".into(),
+            service_account: "qwen".into(),
+            revision: "serving/qwen/abc".into(),
+            owner: Some(Owner {
+                api_version: "apps/v1".into(),
+                kind: "Deployment".into(),
+                name: "qwen".into(),
+                uid: "controller-a".into(),
+            }),
+        };
+        let mut image = manifest(&[]);
+        assert!(
+            image.identity_refusal(&expected).is_some(),
+            "legacy images fail closed"
+        );
+        let mut captured = expected.clone();
+        captured.pod = "replica-b".into();
+        captured.uid = "pod-b".into();
+        image.attestation = Some(captured.clone());
+        assert_eq!(image.identity_refusal(&expected), None);
+        for field in [
+            "namespace",
+            "revision",
+            "service_account",
+            "controller",
+            "unowned",
+            "image",
+            "configuration",
+            "model",
+            "fingerprint_missing",
+            "fingerprint_version",
+        ] {
+            let mut foreign = captured.clone();
+            match field {
+                "namespace" => foreign.namespace = "other".into(),
+                "revision" => foreign.revision = "serving/qwen/different".into(),
+                "service_account" => foreign.service_account = "other".into(),
+                "controller" => foreign.owner.as_mut().unwrap().uid = "recreated".into(),
+                "unowned" => foreign.owner = None,
+                "image" => {
+                    foreign.fingerprint.as_mut().unwrap().image =
+                        format!("sha256:{}", "c".repeat(64))
+                }
+                "configuration" => {
+                    foreign.fingerprint.as_mut().unwrap().configuration =
+                        format!("sha256:{}", "c".repeat(64))
+                }
+                "model" => {
+                    foreign.fingerprint.as_mut().unwrap().model =
+                        format!("sha256:{}", "c".repeat(64))
+                }
+                "fingerprint_missing" => foreign.fingerprint = None,
+                "fingerprint_version" => foreign.fingerprint.as_mut().unwrap().format = 2,
+                _ => unreachable!(),
+            }
+            image.attestation = Some(foreign);
+            assert!(image.identity_refusal(&expected).is_some(), "{field}");
+        }
+        let unowned = Attestation {
+            owner: None,
+            ..expected.clone()
+        };
+        image.attestation = Some(unowned.clone());
+        assert_eq!(image.identity_refusal(&unowned), None);
+        let other_sa = Attestation {
+            service_account: "other".into(),
+            ..unowned
+        };
+        assert!(image.identity_refusal(&other_sa).is_some());
     }
 
     fn pod_refusal(refusal: Option<Refusal>) -> String {
@@ -284,6 +388,7 @@ mod tests {
         assert_eq!(Manifest::load(&dir).unwrap(), manifest);
 
         let drawn = Manifest {
+            attestation: None,
             image: Some(ImageId::draw()),
             ..manifest
         };
@@ -309,6 +414,7 @@ mod tests {
     fn a_manifest_with_an_environment_and_no_image_id_is_refused_for_the_node() {
         let dir = scratch("no-id");
         let unnamed = Manifest {
+            attestation: None,
             image: None,
             ..manifest(&[4])
         };

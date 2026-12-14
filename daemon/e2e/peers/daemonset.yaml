@@ -17,6 +17,7 @@ spec:
             - --store-dir=/store
             - --tools-dir=/tools
             - --min-free-gib=1
+            - --max-checkpoint-gib=1
           env:
             - name: SNAPSHOTD_TOPOLOGY_LEVELS
               value: e2e.snapshotd/rack,kubernetes.io/hostname

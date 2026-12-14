@@ -72,6 +72,11 @@ RUN grep -q "rev = \"${NIXL_REF}\"" /tmp/Cargo.toml \
 COPY daemon /src/daemon
 RUN cd /src/daemon && cargo build --release --locked --features nixl
 
+FROM nixl AS nixl-check
+RUN rustup component add clippy && cd /src/daemon \
+    && cargo clippy --locked --workspace --features nixl --benches --tests --examples -- -D warnings \
+    && cargo test --locked --workspace --features nixl
+
 FROM ${EL_BUILD_IMAGE} AS criu
 RUN dnf install -y dnf-plugins-core epel-release \
     && dnf config-manager --set-enabled crb \

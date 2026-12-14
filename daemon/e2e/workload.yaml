@@ -10,10 +10,14 @@ spec:
       app: stand-in
   template:
     metadata:
+      annotations:
+        snapshot.llm-d.ai/model-digest: none
       labels:
         app: stand-in
         snapshot.llm-d.ai/workload: stand-in
     spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
       terminationGracePeriodSeconds: 2
       containers:
         - name: main

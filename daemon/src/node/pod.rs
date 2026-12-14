@@ -21,7 +21,7 @@ use crate::node::process::{self, HostPid, PodPid, blocking, copy_tree, copy_tree
 use crate::node::report::{self, gib, plain, seconds};
 use crate::node::shim::ShimClient;
 use crate::node::step::{self, Step};
-use crate::store::{Class, RESTORE_LOG_TAIL, RevisionKey, directory_bytes};
+use crate::store::{Attestation, Class, RESTORE_LOG_TAIL, RevisionKey, directory_bytes};
 use crate::vllm::{Control, Endpoint, PauseMode};
 use snapshotd_shim::SERVER_LOG;
 
@@ -73,6 +73,11 @@ pub struct Pod {
     gpus: Vec<Gpu>,
     /// Every GPU the container can open.
     visible: Vec<GpuUuid>,
+}
+
+pub struct CaptureIdentity<'a> {
+    pub environment: &'a Environment,
+    pub attestation: &'a Attestation,
 }
 
 impl Pod {
@@ -188,7 +193,7 @@ impl Pod {
         image: &Path,
         class: &Class,
         revision: &RevisionKey,
-        environment: &Environment,
+        identity: CaptureIdentity<'_>,
         metrics: &Metrics,
     ) -> Result<()> {
         let started = Instant::now();
@@ -234,10 +239,11 @@ impl Pod {
         fs::create_dir_all(self.init.root(WORK)).context("create the work directory")?;
         let log = self.init.root(&format!("{WORK}/dump.log"));
         step::run_observed(Step::CriuDump, metrics, async {
+            let mut dump = criu::command(self.init, "dump");
+            criu::dump_directory(&mut dump, &image.join("img"))?;
             criu::run(
-                criu::command(self.init, "dump")
-                    .args(["-t", &root.to_string()])
-                    .args(["-D", &format!("{IMAGE}/img"), "-W", WORK])
+                dump.args(["-t", &root.to_string()])
+                    .args(["-W", WORK])
                     .args(["--ghost-limit", "1G", "-o", "dump.log"]),
                 "criu dump",
                 &log,
@@ -260,11 +266,12 @@ impl Pod {
         })
         .await?;
         Manifest {
+            attestation: Some(identity.attestation.clone()),
             image: Some(ImageId::draw()),
             root,
             gpus: self.gpus.clone(),
             address: self.address(),
-            environment: Some(environment.clone()),
+            environment: Some(identity.environment.clone()),
             encryption_key_id: None,
         }
         .save(image)?;

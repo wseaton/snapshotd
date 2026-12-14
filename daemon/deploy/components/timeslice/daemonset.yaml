@@ -10,7 +10,19 @@ spec:
           env:
             - name: SNAPSHOTD_TIMESLICE_LISTEN
               value: 0.0.0.0:9001
+            - name: SNAPSHOTD_TIMESLICE_TLS_CERT
+              value: /etc/snapshotd/timeslice/tls.crt
+            - name: SNAPSHOTD_TIMESLICE_TLS_KEY
+              value: /etc/snapshotd/timeslice/tls.key
+          volumeMounts:
+            - name: timeslice-tls
+              mountPath: /etc/snapshotd/timeslice
+              readOnly: true
           ports:
             - name: timeslice
               containerPort: 9001
               hostPort: 9001
+      volumes:
+        - name: timeslice-tls
+          secret:
+            secretName: snapshotd-timeslice-tls

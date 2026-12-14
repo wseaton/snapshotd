@@ -109,7 +109,9 @@ impl Status {
     }
 }
 
+#[tonic::async_trait]
 pub trait Holder: Send + Sync + 'static {
+    async fn authorize(&self, token: &str, revision: &RevisionKey) -> Result<(), StatusCode>;
     fn status(&self, revision: &RevisionKey) -> Status;
     /// Decide whether to hand `revision` over, and what to do with the
     /// connection if so.
@@ -194,17 +196,46 @@ impl Identity {
     }
 }
 
+struct BridgeGuard {
+    socket: UnixStream,
+    tasks: Vec<tokio::task::AbortHandle>,
+}
+impl Drop for BridgeGuard {
+    fn drop(&mut self) {
+        // Also wake synchronous lane workers when the async caller is cancelled.
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
 async fn carry<T: Send + 'static>(
     remote: impl AsyncRead + AsyncWrite + Send + 'static,
     key: Option<TransferKey>,
     work: impl FnOnce(Tunnel) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    carry_within(remote, key, work, Duration::from_secs(900)).await
+}
+
+async fn carry_within<T: Send + 'static>(
+    remote: impl AsyncRead + AsyncWrite + Send + 'static,
+    key: Option<TransferKey>,
+    work: impl FnOnce(Tunnel) -> Result<T> + Send + 'static,
+    within: Duration,
+) -> Result<T> {
     let (ours, theirs) = tokio::net::UnixStream::pair().context("make a socket pair")?;
     let theirs = theirs.into_std().context("hand over a socket")?;
     theirs.set_nonblocking(false)?;
+    theirs.set_read_timeout(Some(Duration::from_secs(60)))?;
+    theirs.set_write_timeout(Some(Duration::from_secs(60)))?;
+    let mut guard = BridgeGuard {
+        socket: theirs.try_clone()?,
+        tasks: Vec::new(),
+    };
     let (mut from_work, mut to_work) = ours.into_split();
     let (mut from_remote, mut to_remote) = tokio::io::split(remote);
-    let outbound = tokio::spawn(async move {
+    let mut outbound = tokio::spawn(async move {
         tokio::io::copy(&mut from_work, &mut to_remote).await?;
         to_remote.shutdown().await
     });
@@ -212,15 +243,23 @@ async fn carry<T: Send + 'static>(
         let _ = tokio::io::copy(&mut from_remote, &mut to_work).await;
         let _ = to_work.shutdown().await;
     });
-    let outcome = tokio::task::spawn_blocking(move || {
-        work(Tunnel {
-            socket: theirs,
-            key,
-        })
-    })
-    .await;
-    let _ = timeout(LAST_WORDS, outbound).await;
-    inbound.abort();
+    guard.tasks.push(outbound.abort_handle());
+    guard.tasks.push(inbound.abort_handle());
+    let outcome = timeout(
+        within,
+        tokio::task::spawn_blocking(move || {
+            work(Tunnel {
+                socket: theirs,
+                key,
+            })
+        }),
+    )
+    .await
+    .context("peer transfer timed out")?;
+    // The guard holds a duplicate of the worker's socket. Close its write
+    // side so normal completion drains immediately instead of waiting for EOF.
+    let _ = guard.socket.shutdown(std::net::Shutdown::Write);
+    let _ = timeout(LAST_WORDS, &mut outbound).await;
     outcome.context("the work on a peer connection panicked")?
 }
 
@@ -238,7 +277,7 @@ fn asks_no_encrypt(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(ENCRYPT_NONE.as_bytes()))
 }
 
-fn answer(mut request: Request<Incoming>, holder: &impl Holder) -> Response<Full<Bytes>> {
+async fn answer(mut request: Request<Incoming>, holder: &impl Holder) -> Response<Full<Bytes>> {
     let status = |status| {
         let mut response = Response::new(Full::default());
         *response.status_mut() = status;
@@ -252,6 +291,18 @@ fn answer(mut request: Request<Incoming>, holder: &impl Holder) -> Response<Full
     let Some(revision) = revision.filter(|_| request.method() == Method::GET) else {
         return status(StatusCode::NOT_FOUND);
     };
+    let token = match crate::access::bearer(
+        request
+            .headers()
+            .get("x-snapshotd-authorization")
+            .and_then(|value| value.to_str().ok()),
+    ) {
+        Ok(token) => token,
+        Err(_) => return status(StatusCode::UNAUTHORIZED),
+    };
+    if let Err(code) = holder.authorize(token, &revision).await {
+        return status(code);
+    }
     if !asks_to_upgrade(request.headers()) {
         return match serde_json::to_vec(&holder.status(&revision)) {
             Ok(body) => Response::new(Full::from(body)),
@@ -314,7 +365,7 @@ pub async fn serve(listener: TcpListener, holder: Arc<impl Holder>) {
         tokio::spawn(async move {
             let service = service_fn(move |request| {
                 let holder = Arc::clone(&holder);
-                async move { Ok::<_, Infallible>(answer(request, holder.as_ref())) }
+                async move { Ok::<_, Infallible>(answer(request, holder.as_ref()).await) }
             });
             let served = hyper::server::conn::http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)
@@ -354,7 +405,11 @@ async fn open(peer: SocketAddr, identity: &Identity) -> Result<Sender> {
 fn request(identity: &Identity, revision: &RevisionKey) -> Result<hyper::http::request::Builder> {
     Ok(Request::get(format!("{ROUTE}{revision}"))
         .header(HOST, &identity.server_name)
-        .header(AUTHORIZATION, format!("Bearer {}", identity.token()?)))
+        .header(AUTHORIZATION, format!("Bearer {}", identity.token()?))
+        .header(
+            "x-snapshotd-authorization",
+            format!("Bearer {}", identity.token()?),
+        ))
 }
 
 fn refused(status: StatusCode) -> anyhow::Error {
@@ -604,7 +659,21 @@ mod tests {
         Place::of(&levels, &[("rack".to_string(), "237".to_string())].into())
     }
 
+    #[tonic::async_trait]
     impl Holder for Fixture {
+        async fn authorize(
+            &self,
+            token: &str,
+            revision: &RevisionKey,
+        ) -> Result<(), hyper::StatusCode> {
+            match token {
+                "forbidden" => Err(hyper::StatusCode::FORBIDDEN),
+                "unavailable" => Err(hyper::StatusCode::SERVICE_UNAVAILABLE),
+                "invalid" => Err(hyper::StatusCode::UNAUTHORIZED),
+                _ if revision.namespace() != "serving" => Err(hyper::StatusCode::FORBIDDEN),
+                _ => Ok(()),
+            }
+        }
         fn status(&self, revision: &RevisionKey) -> Status {
             let name = revision.to_string();
             Status {
@@ -811,7 +880,7 @@ mod tests {
             let mut stream = std::net::TcpStream::connect(daemon.address).unwrap();
             write!(
                 stream,
-                "{request}\r\nHost: peer\r\nConnection: close\r\n\r\n"
+                "{request}\r\nHost: peer\r\nx-snapshotd-authorization: Bearer valid\r\nConnection: close\r\n\r\n"
             )
             .unwrap();
             let status = line(&mut stream);
@@ -1047,5 +1116,85 @@ mod tests {
         assert!(inquire(classical_addr, &custom, &held).await.unwrap().held);
         custom.tls_groups = Some("NotARealGroup".to_string());
         assert!(inquire(classical_addr, &custom, &held).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_transfer_timeout_closes_the_socket_held_by_a_blocking_worker() {
+        let (remote, _silent) = tokio::io::duplex(64);
+        let (done, observed) = tokio::sync::oneshot::channel();
+        let result = super::carry_within(
+            remote,
+            Some(crate::encrypt::TransferKey::from_bytes([7; 32])),
+            move |mut tunnel| {
+                let mut byte = [0];
+                let result = std::io::Read::read(&mut tunnel.socket, &mut byte);
+                let _ = done.send(result.is_err() || matches!(result, Ok(0)));
+                Ok(())
+            },
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(format!("{:#}", result.unwrap_err()).contains("timed out"));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), observed)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_transfer_wakes_its_blocking_worker() {
+        let (remote, _silent) = tokio::io::duplex(64);
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (done, observed) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(super::carry(
+            remote,
+            Some(crate::encrypt::TransferKey::from_bytes([7; 32])),
+            move |mut tunnel| {
+                let _ = started.send(());
+                let mut byte = [0];
+                let result = std::io::Read::read(&mut tunnel.socket, &mut byte);
+                let _ = done.send(result.is_err() || matches!(result, Ok(0)));
+                Ok(())
+            },
+        ));
+        running.await.unwrap();
+        task.abort();
+        let _ = task.await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), observed)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn denied_or_unavailable_authorization_never_exposes_status_or_admits_work() {
+        let daemon = holder(|_| panic!("unauthorized transfer")).await;
+        for upgrade in [false, true] {
+            for (token, namespace, expected) in [
+                ("", "serving", "401"),
+                ("invalid", "serving", "401"),
+                ("forbidden", "serving", "403"),
+                ("valid", "other", "403"),
+                ("unavailable", "serving", "503"),
+            ] {
+                let mut stream = std::net::TcpStream::connect(daemon.address).unwrap();
+                let authorization = if token.is_empty() {
+                    String::new()
+                } else {
+                    format!("x-snapshotd-authorization: Bearer {token}\r\n")
+                };
+                let connection = if upgrade {
+                    "Connection: upgrade\r\nUpgrade: snapshotd-transfer/1\r\n"
+                } else {
+                    "Connection: close\r\n"
+                };
+                write!(stream, "GET /v1/checkpoints/{namespace}/qwen/held HTTP/1.1\r\nHost: peer\r\n{authorization}{connection}\r\n").unwrap();
+                assert!(line(&mut stream).starts_with(&format!("HTTP/1.1 {expected}")));
+            }
+        }
+        assert_eq!(daemon.admitted.load(Ordering::SeqCst), 0);
     }
 }

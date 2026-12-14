@@ -15,6 +15,8 @@ spec:
         app: snapshot-serve
         snapshot.llm-d.ai/workload: snapshot-serve
     spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
       initContainers:
         - name: snapshot-tools
           image: ghcr.io/wseaton/snapshotd/snapshotd
@@ -117,6 +119,7 @@ spec:
               mountPath: /run/snapshotd
             - name: models
               mountPath: /models
+              readOnly: true
             - name: dshm
               mountPath: /dev/shm
             - name: dshm

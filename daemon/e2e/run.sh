@@ -13,6 +13,7 @@
 #
 # Environment:
 #   CLUSTER  kind cluster to use, created if missing (default snapshotd-e2e)
+#   SKIP_BUILD  1: use the existing local test image (default 0)
 #   KEEP     1: leave the cluster and its pods behind (default 0)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -24,7 +25,13 @@ finish() { [ "${KEEP:-0}" = 1 ] || kind delete cluster --name "$CLUSTER"; }
 
 grep -qx "$CLUSTER" <<<"$(kind get clusters)" || kind create cluster --name "$CLUSTER" --wait 180s
 trap finish EXIT
-docker build --load -t "$IMAGE" --target e2e -f images/snapshotd/Dockerfile .
+[ "${SKIP_BUILD:-0}" = 1 ] || docker build --load -t "$IMAGE" --target e2e -f images/snapshotd/Dockerfile .
+mount_check=$(docker run -d --privileged --entrypoint bash \
+  -v "$PWD/daemon/e2e/mounts.sh:/test-mounts.sh:ro" "$IMAGE" /test-mounts.sh)
+mount_status=$(docker wait "$mount_check")
+docker logs "$mount_check"
+docker rm "$mount_check" >/dev/null
+[ "$mount_status" = 0 ] || fail "mount isolation test failed"
 kind load docker-image "$IMAGE" --name "$CLUSTER"
 k apply -k daemon/e2e
 k -n snapshotd rollout status ds/snapshotd --timeout=180s
@@ -219,4 +226,6 @@ settle 2
 on_node grep -q snapshotd_e2e_absent "$flagged/image/manifest.json" \
   && fail "the recaptured checkpoint still needs the absent flag"
 running "the recapture"
+CLUSTER="$CLUSTER" bash daemon/e2e/identity.sh
+CLUSTER="$CLUSTER" bash daemon/e2e/fingerprint.sh
 echo PASS

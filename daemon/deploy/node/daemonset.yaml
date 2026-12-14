@@ -18,6 +18,7 @@ spec:
     spec:
       serviceAccountName: snapshotd
       hostPID: true
+      terminationGracePeriodSeconds: 45
       nodeSelector:
         nvidia.com/gpu.present: "true"
       tolerations:
@@ -51,6 +52,18 @@ spec:
             - --tools-dir=/tools
           securityContext:
             privileged: true
+          startupProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /readyz, port: metrics}
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 10
+            failureThreshold: 3
           ports:
             - name: metrics
               containerPort: 9090
@@ -66,6 +79,7 @@ spec:
           volumeMounts:
             - name: tools
               mountPath: /tools
+              readOnly: true
             - name: store
               mountPath: /store
             - name: runtime

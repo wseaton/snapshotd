@@ -26,6 +26,7 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::access::{self, Subject};
 use crate::cri::Runtime;
 use crate::cuda::{self, Driver, GpuMap, Phase};
 use crate::metrics::{Action, Metrics, Outcome};
@@ -46,6 +47,12 @@ pub struct Args {
     /// when unset.
     #[arg(long, env = "SNAPSHOTD_TIMESLICE_LISTEN")]
     timeslice_listen: Option<SocketAddr>,
+    /// PEM certificate chain for the time-slice API (required when enabled).
+    #[arg(long, env = "SNAPSHOTD_TIMESLICE_TLS_CERT")]
+    timeslice_tls_cert: Option<PathBuf>,
+    /// PEM private key for the time-slice API.
+    #[arg(long, env = "SNAPSHOTD_TIMESLICE_TLS_KEY")]
+    timeslice_tls_key: Option<PathBuf>,
     /// Pod label whose value is a time-sliced job's id.
     #[arg(
         long,
@@ -128,6 +135,7 @@ fn step(action: Action, seen: Seen) -> Result<Step> {
 }
 
 struct Operation {
+    job: String,
     started: Instant,
     /// Milliseconds it took and its error, once it has finished.
     finished: Option<(i64, Option<String>)>,
@@ -141,6 +149,7 @@ struct Book {
 }
 
 struct Agent {
+    api: kube::Client,
     args: Args,
     runtime_socket: PathBuf,
     nvml: Arc<Nvml>,
@@ -190,16 +199,19 @@ impl Agent {
             .map_err(|_| Status::internal("the agent's state is poisoned"))
     }
 
-    async fn jobs(&self) -> Result<BTreeMap<String, Seen>> {
+    async fn jobs(&self, namespace: &str) -> Result<BTreeMap<String, Seen>> {
         let label = &self.args.timeslice_job_label;
         let mut runtime = Runtime::connect(&self.runtime_socket).await?;
         let mut roots: BTreeMap<String, Vec<i32>> = BTreeMap::new();
         for sandbox in runtime.sandboxes(label).await? {
+            if sandbox.namespace != namespace {
+                continue;
+            }
             let Some(job) = sandbox.labels.get(label) else {
                 continue;
             };
             roots
-                .entry(job.clone())
+                .entry(format!("{namespace}/{job}"))
                 .or_default()
                 .extend(runtime.pids(&sandbox).await?);
         }
@@ -237,7 +249,12 @@ impl Agent {
     }
 
     async fn seen(&self, job: &str) -> Result<Seen> {
-        Ok(self.jobs().await?.remove(job).unwrap_or(Seen::Idle))
+        let (namespace, _) = job.split_once('/').context("qualified job ID required")?;
+        Ok(self
+            .jobs(namespace)
+            .await?
+            .remove(job)
+            .unwrap_or(Seen::Idle))
     }
 
     async fn run(&self, action: Action, job: &str) -> Result<()> {
@@ -271,6 +288,7 @@ impl Agent {
         book.operations.insert(
             id.clone(),
             Operation {
+                job: job.clone(),
                 started: Instant::now(),
                 finished: None,
             },
@@ -326,11 +344,77 @@ fn supported(config: Option<&pb::BackendConfig>) -> Result<(), Status> {
     }
 }
 
+fn namespace(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 63
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value.as_bytes()[value.len() - 1].is_ascii_alphanumeric()
+}
+
 fn named(job_id: String) -> Result<String, Status> {
-    if job_id.is_empty() {
-        return Err(Status::invalid_argument("job_id is required"));
+    let valid = job_id.split_once('/').is_some_and(|(ns, job)| {
+        namespace(ns)
+            && !job.is_empty()
+            && job.len() <= 63
+            && job
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+            && job.as_bytes()[0].is_ascii_alphanumeric()
+            && job.as_bytes()[job.len() - 1].is_ascii_alphanumeric()
+    });
+    if !valid {
+        return Err(Status::invalid_argument(
+            "job_id must be <namespace>/<job-label>",
+        ));
     }
     Ok(job_id)
+}
+
+fn auth_error(error: access::AccessError) -> Status {
+    match error {
+        access::AccessError::Authentication(_) => {
+            Status::unauthenticated("valid audience-bound bearer token required")
+        }
+        access::AccessError::Forbidden => Status::permission_denied("time-slice permission denied"),
+        _ => Status::unavailable("authorization service unavailable"),
+    }
+}
+
+impl Agent {
+    async fn subject<T>(&self, request: &Request<T>) -> Result<Subject, Status> {
+        let token = access::bearer(
+            request
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+        )
+        .map_err(auth_error)?;
+        access::authenticate(&self.api, token, "snapshotd-timeslice")
+            .await
+            .map_err(auth_error)
+    }
+}
+
+async fn permit(
+    client: &kube::Client,
+    subject: &Subject,
+    job: &str,
+    action: &str,
+    verb: &str,
+) -> Result<(), Status> {
+    let (namespace, name) = job
+        .split_once('/')
+        .ok_or_else(|| Status::invalid_argument("qualified job ID required"))?;
+    access::require(
+        client,
+        subject,
+        access::permission(namespace, "timeslicejobs", Some(action), Some(name), verb),
+    )
+    .await
+    .map_err(auth_error)
 }
 
 struct Service(Arc<Agent>);
@@ -341,9 +425,13 @@ impl SnapshotAgentService for Service {
         &self,
         request: Request<pb::SnapshotRequest>,
     ) -> Result<Response<pb::SnapshotResponse>, Status> {
+        let subject = self.0.subject(&request).await?;
         let request = request.into_inner();
         supported(request.backend_config.as_ref())?;
-        let operation_id = self.0.begin(Action::Snapshot, named(request.job_id)?)?;
+        let job = named(request.job_id)?;
+        permit(&self.0.api, &subject, &job, "snapshot", "update").await?;
+        info!(caller = %subject.user, %job, "authorized time-slice snapshot");
+        let operation_id = self.0.begin(Action::Snapshot, job)?;
         Ok(Response::new(pb::SnapshotResponse { operation_id }))
     }
 
@@ -351,9 +439,13 @@ impl SnapshotAgentService for Service {
         &self,
         request: Request<pb::RestoreRequest>,
     ) -> Result<Response<pb::RestoreResponse>, Status> {
+        let subject = self.0.subject(&request).await?;
         let request = request.into_inner();
         supported(request.backend_config.as_ref())?;
-        let operation_id = self.0.begin(Action::Restore, named(request.job_id)?)?;
+        let job = named(request.job_id)?;
+        permit(&self.0.api, &subject, &job, "restore", "update").await?;
+        info!(caller = %subject.user, %job, "authorized time-slice restore");
+        let operation_id = self.0.begin(Action::Restore, job)?;
         Ok(Response::new(pb::RestoreResponse { operation_id }))
     }
 
@@ -361,7 +453,16 @@ impl SnapshotAgentService for Service {
         &self,
         request: Request<pb::GetOperationRequest>,
     ) -> Result<Response<pb::GetOperationResponse>, Status> {
+        let subject = self.0.subject(&request).await?;
         let id = request.into_inner().operation_id;
+        let job = self
+            .0
+            .book()?
+            .operations
+            .get(&id)
+            .map(|op| op.job.clone())
+            .ok_or_else(|| Status::not_found("operation not found"))?;
+        permit(&self.0.api, &subject, &job, "operations", "get").await?;
         let book = self.0.book()?;
         let operation = book
             .operations
@@ -386,18 +487,49 @@ impl SnapshotAgentService for Service {
 
     async fn status(
         &self,
-        _: Request<pb::StatusRequest>,
+        request: Request<pb::StatusRequest>,
     ) -> Result<Response<pb::StatusResponse>, Status> {
+        let subject = self.0.subject(&request).await?;
+        let ns = request
+            .metadata()
+            .get("x-snapshotd-namespace")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| namespace(v))
+            .ok_or_else(|| Status::invalid_argument("x-snapshotd-namespace is required"))?;
+        access::require(
+            &self.0.api,
+            &subject,
+            access::permission(ns, "timeslicejobs", None, None, "list"),
+        )
+        .await
+        .map_err(auth_error)?;
+        let node_metrics = request
+            .metadata()
+            .get("x-snapshotd-node-metrics")
+            .is_some_and(|v| v == "true");
+        if node_metrics {
+            access::require(
+                &self.0.api,
+                &subject,
+                access::permission("", "timeslicenodes", None, None, "get"),
+            )
+            .await
+            .map_err(auth_error)?;
+        }
         let jobs = self
             .0
-            .jobs()
+            .jobs(ns)
             .await
             .map_err(|error| Status::unavailable(format!("{error:#}")))?;
         let nvml = Arc::clone(&self.0.nvml);
-        let accelerator_statuses = tokio::task::spawn_blocking(move || accelerators(&nvml))
-            .await
-            .map_err(|_| Status::internal("reading the GPUs panicked"))?
-            .map_err(|error| Status::unavailable(format!("{error:#}")))?;
+        let accelerator_statuses = if node_metrics {
+            tokio::task::spawn_blocking(move || accelerators(&nvml))
+                .await
+                .map_err(|_| Status::internal("reading the GPUs panicked"))?
+                .map_err(|error| Status::unavailable(format!("{error:#}")))?
+        } else {
+            Vec::new()
+        };
         let book = self.0.book()?;
         let job_statuses = jobs
             .into_iter()
@@ -431,11 +563,32 @@ impl SnapshotAgentService for Service {
     }
 }
 
-pub fn start(args: &Args, runtime_socket: &Path, metrics: Arc<Metrics>) -> Result<()> {
+pub async fn start(args: &Args, runtime_socket: &Path, metrics: Arc<Metrics>) -> Result<()> {
     let Some(address) = args.timeslice_listen else {
         return Ok(());
     };
+    let cert = args
+        .timeslice_tls_cert
+        .as_ref()
+        .context("time-slice TLS certificate is required")?;
+    let key = args
+        .timeslice_tls_key
+        .as_ref()
+        .context("time-slice TLS key is required")?;
+    let tls =
+        tonic::transport::ServerTlsConfig::new().identity(tonic::transport::Identity::from_pem(
+            tokio::fs::read(cert)
+                .await
+                .context("read time-slice TLS certificate")?,
+            tokio::fs::read(key)
+                .await
+                .context("read time-slice TLS key")?,
+        ));
+    let mut server = tonic::transport::Server::builder().tls_config(tls)?;
     let agent = Arc::new(Agent {
+        api: kube::Client::try_default()
+            .await
+            .context("time-slice authorization requires Kubernetes credentials")?,
         args: args.clone(),
         runtime_socket: runtime_socket.to_path_buf(),
         nvml: Arc::new(cuda::nvml()?),
@@ -448,7 +601,7 @@ pub fn start(args: &Args, runtime_socket: &Path, metrics: Arc<Metrics>) -> Resul
         reporter
             .set_serving::<SnapshotAgentServiceServer<Service>>()
             .await;
-        let served = tonic::transport::Server::builder()
+        let served = server
             .add_service(health)
             .add_service(SnapshotAgentServiceServer::new(Service(agent)))
             .serve(address)
@@ -510,5 +663,91 @@ mod tests {
                 Seen::Torn
             );
         }
+    }
+    #[test]
+    fn job_ids_cannot_cross_namespace_boundaries_or_address_arbitrary_pids() {
+        for id in [
+            "",
+            "model",
+            "/model",
+            "tenant/",
+            "tenant/model/extra",
+            "../model",
+            "tenant/../x",
+            "Tenant/model",
+            "tenant/model%2fother",
+            "tenant/123/456",
+        ] {
+            assert!(super::named(id.into()).is_err(), "{id}");
+        }
+        assert_eq!(
+            super::named("tenant-a/model_1.2".into()).unwrap(),
+            "tenant-a/model_1.2"
+        );
+        assert_ne!(
+            super::named("a/model".into()).unwrap(),
+            super::named("b/model".into()).unwrap()
+        );
+    }
+    #[tokio::test]
+    async fn every_job_operation_checks_its_own_namespace_name_and_permission() {
+        use http_body_util::{BodyExt, Full};
+        use hyper::{Request, Response, body::Bytes};
+        use serde_json::json;
+        for (action, verb) in [
+            ("snapshot", "update"),
+            ("restore", "update"),
+            ("operations", "get"),
+        ] {
+            for allowed in [true, false] {
+                let service = tower::service_fn(
+                    move |request: Request<kube::client::Body>| async move {
+                        let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                        let review: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(
+                            review["spec"]["resourceAttributes"],
+                            json!({"group":"snapshot.llm-d.ai","namespace":"tenant-b","resource":"timeslicejobs","subresource":action,"name":"training","verb":verb})
+                        );
+                        Ok::<_, std::io::Error>(Response::new(Full::new(Bytes::from(serde_json::to_vec(&json!({
+                        "apiVersion":"authorization.k8s.io/v1","kind":"SubjectAccessReview","spec":{},"status":{"allowed":allowed}
+                    })).unwrap()))))
+                    },
+                );
+                let client = kube::Client::new(service, "default");
+                let result = super::permit(
+                    &client,
+                    &crate::access::Subject::service_account("tenant-a", "orchestrator"),
+                    "tenant-b/training",
+                    action,
+                    verb,
+                )
+                .await;
+                if allowed {
+                    assert!(result.is_ok());
+                } else {
+                    assert_eq!(result.unwrap_err().code(), tonic::Code::PermissionDenied);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_enabled_listener_requires_tls_before_loading_the_gpu_driver() {
+        let args = super::Args {
+            timeslice_listen: Some("127.0.0.1:9001".parse().unwrap()),
+            timeslice_tls_cert: None,
+            timeslice_tls_key: None,
+            timeslice_job_label: "timeslice.io/job-id".into(),
+            timeslice_lock_timeout_s: 60,
+            timeslice_operations: 1024,
+        };
+        let error = super::start(
+            &args,
+            std::path::Path::new("/unused"),
+            std::sync::Arc::new(crate::metrics::Metrics::default()),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("TLS certificate is required"));
     }
 }

@@ -27,6 +27,12 @@ pub struct Sandbox {
     pub annotations: HashMap<String, String>,
 }
 
+pub struct ContainerIdentity {
+    pub id: String,
+    pub pid: i32,
+    pub image: String,
+}
+
 pub struct Runtime {
     client: RuntimeServiceClient<Channel>,
 }
@@ -151,6 +157,43 @@ impl Runtime {
             Some(found) => self.init(found).await.map(Some),
             None => Ok(None),
         }
+    }
+
+    pub async fn identity(
+        &mut self,
+        sandbox: &Sandbox,
+        name: &str,
+    ) -> Result<Option<ContainerIdentity>> {
+        let Some(container) = self
+            .running(sandbox)
+            .await?
+            .into_iter()
+            .find(|c| c.labels.get(CONTAINER_NAME).is_some_and(|n| n == name))
+        else {
+            return Ok(None);
+        };
+        let response = self
+            .client
+            .container_status(pb::ContainerStatusRequest {
+                container_id: container.id.clone(),
+                verbose: true,
+            })
+            .await?
+            .into_inner();
+        let pid = container_pid(&response.info)?;
+        let status = response
+            .status
+            .context("runtime returned no container status")?;
+        if status.id != container.id
+            || status.state != i32::from(pb::ContainerState::ContainerRunning)
+        {
+            bail!("container changed while reading its image identity");
+        }
+        Ok(Some(ContainerIdentity {
+            id: container.id,
+            pid,
+            image: status.image_ref,
+        }))
     }
 
     pub async fn pids(&mut self, sandbox: &Sandbox) -> Result<Vec<i32>> {

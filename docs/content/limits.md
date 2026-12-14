@@ -44,8 +44,9 @@ Each gap below is the current behavior, then what is missing.
 
 **Correctness**
 
-- The revision key is `pod-template-hash`. It misses model files changed in place, images by tag
-  and a recreated Deployment.
+- The revision hash still comes from pod labels. Immutable controller UID and ServiceAccount
+  checks prevent reuse across a recreated controller, but the key still misses model files changed
+  in place and images changed behind a tag. Legacy checkpoints without attestation are refused.
 - A checkpoint records an id drawn when it is taken, the node's NVIDIA driver version, GPU
   models and compute capabilities, the first CPU's flags from `/proc/cpuinfo`, SHA-256 digests of
   CRIU and the cuInterpose libraries, the kernel release and the daemon version. Before a restore
@@ -76,15 +77,19 @@ Each gap below is the current behavior, then what is missing.
 **Placement**
 
 - The scheduler does not know which nodes hold a checkpoint.
-- Every node captures the first pod of each revision it sees, with no cluster-wide claim and no
-  per-node limit.
+- Every node captures the first pod of each revision it sees, with no cluster-wide claim.
+  Per-node operation concurrency and byte reservations are configurable.
 - Rollouts capture again on every node.
 
 **Lifecycle**
 
 - Store classes remove revisions by age. Missing: deletion with the workload, cluster-wide quota,
   eviction under pressure, an API to list and delete checkpoints.
-- A dying daemon strands pods mid-operation; a pod with no daemon cold boots after 30 s.
+- Interrupted startup/checkpoint/restore operations restart the container after a bounded shim
+  grace period or lease. Already-serving workloads survive daemon loss. GPU calls and blocked
+  kernel I/O can outlive async cancellation; validate this on the target driver and filesystem.
+- Capture size monitoring is periodic, so hard storage isolation still requires filesystem quotas.
+  Shared class directories permit only one daemon owner; use per-node directories on shared PVCs.
 - Connections other clients hold to the server are dead after restore.
 - Only one container per pod (`--container`) is handled.
 - Weights are released and reloaded from the model volume. ModelExpress peer reload is not wired
@@ -94,3 +99,15 @@ Each gap below is the current behavior, then what is missing.
 
 Not needed, unlike the Dynamo Snapshot integration: `SnapshotJob`/`PodSnapshot`, donor pods, pods
 held unscheduled during capture, a volume every node mounts, and privileged workload pods.
+
+Checkpoint fingerprints require resolved image digests, immutable ConfigMaps/Secrets and an
+operator-declared immutable model digest. Model bytes are not rehashed: read-only mounts and
+admission-enforced artifact immutability are part of the deployment contract. Dynamic projections,
+automounted ServiceAccount credentials and multiple application containers currently cold boot.
+Time-slice clients require TLS, audience-bound tokens, namespace-qualified job IDs and namespace
+metadata for status calls; older experimental clients need updating.
+
+LWS assigns per-ordinal hostnames and leader-address environment values. Those are different
+workload fingerprints, so cross-ordinal restores cold boot. Replacements of the same ordinal
+can reuse its matching checkpoint. Relaxing this check requires a safe way to rebind application
+state that cached the previous leader address; ignoring the environment difference is unsafe.

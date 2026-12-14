@@ -40,6 +40,12 @@ pods are labelled `<service name>-prefill`. [`qwen3-8b-pd/`](qwen3-8b-pd) is an 
   `snapshotd`, which the init container copies the shim out of, and `vllm-checkpoint`, vLLM with
   the checkpoint RPCs on its gRPC control port.
 
+Checkpoint access also needs a namespaced Role/RoleBinding for the workload ServiceAccount;
+see [workload authorization](https://wseaton.github.io/snapshotd/running/#authorize-a-workload).
+Use the verified Deployment name, such as `qwen3-8b-kserve`, in `resourceNames`. The layer's label
+is the opt-in, while the owning template controller determines the checkpoint key. Without
+permission replicas cold boot and do not capture checkpoints.
+
 ## Installing the layer
 
 ```bash

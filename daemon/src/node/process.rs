@@ -1,5 +1,6 @@
 use std::fmt;
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -72,12 +73,36 @@ fn selinux_context(attr: &str) -> Option<&str> {
     (context.matches(':').count() >= 3 && !context.contains(' ')).then_some(context)
 }
 
+/// Kill the complete command group on cancellation, timeout, or completion.
+/// The child remains owned by Tokio until it has been reaped.
+struct ProcessGroup(u32);
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // SAFETY: spawn created this process group; a negative ID targets it.
+        unsafe {
+            libc::kill(-(self.0 as i32), libc::SIGKILL);
+        }
+    }
+}
+
 pub async fn run(command: &mut Command, what: &str) -> Result<()> {
-    let output = command
+    run_within(command, what, Duration::from_secs(900)).await
+}
+
+async fn run_within(command: &mut Command, what: &str, within: Duration) -> Result<()> {
+    command.as_std_mut().process_group(0);
+    let child = command
         .stdin(Stdio::null())
-        .output()
-        .await
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .with_context(|| format!("start {what}"))?;
+    let _group = ProcessGroup(child.id().context("child has no process ID")?);
+    let output = tokio::time::timeout(within, child.wait_with_output())
+        .await
+        .with_context(|| format!("{what} timed out after {within:?}"))?
+        .with_context(|| format!("wait for {what}"))?;
     ensure!(
         output.status.success(),
         "{what} failed ({}): {}{}",
@@ -267,5 +292,65 @@ mod tests {
                 .is_err()
         );
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    async fn cancellation_check(cancel: bool) {
+        let path =
+            std::env::temp_dir().join(format!("snapshotd-process-{}-{cancel}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let target = path.clone();
+        let task = tokio::spawn(async move {
+            let mut command = tokio::process::Command::new("sh");
+            command
+                .args(["-c", "sleep 30 & echo $! > \"$1\"; wait", "sh"])
+                .arg(target);
+            super::run_within(
+                &mut command,
+                "blocked command",
+                std::time::Duration::from_millis(500),
+            )
+            .await
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pid: i32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                break pid;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        if cancel {
+            task.abort();
+        }
+        let outcome = task.await;
+        if !cancel {
+            assert!(format!("{:#}", outcome.unwrap().unwrap_err()).contains("timed out"));
+        }
+        loop {
+            let running = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| !stat.contains(") Z "));
+            if !running {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "descendant survived cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_timeout_kills_the_commands_descendants() {
+        cancellation_check(false).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_an_operation_kills_the_commands_descendants() {
+        cancellation_check(true).await;
     }
 }

@@ -19,11 +19,13 @@
 //! [`Workload`].
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::num::NonZeroUsize;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -70,6 +72,10 @@ impl Workload {
             role: role.map(str::to_string),
             member,
         })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Which pod of its group this is, when the group has more than one.
@@ -195,6 +201,53 @@ pub struct Eviction {
     pub reason: EvictionReason,
 }
 
+/// The controller a pod's workload is named after, as the API server
+/// reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    pub api_version: String,
+    pub kind: String,
+    pub name: String,
+    pub uid: String,
+}
+
+impl fmt::Display for Owner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {} ({})", self.kind, self.name, self.uid)
+    }
+}
+
+/// The pod that captured an image, kept in the image's manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attestation {
+    #[serde(default)]
+    pub fingerprint: Option<crate::node::fingerprint::Fingerprint>,
+    pub namespace: String,
+    pub pod: String,
+    pub uid: String,
+    pub service_account: String,
+    /// `None` for a pod that no controller owns.
+    pub owner: Option<Owner>,
+    /// The revision the pod was keyed to.
+    pub revision: String,
+}
+
+impl Attestation {
+    /// Replicas may share only within the same namespace, complete revision,
+    /// ServiceAccount and controller identity (including UID). Unowned pods
+    /// must both be unowned; their ServiceAccount is the trust boundary.
+    pub fn same_principal(&self, other: &Self) -> bool {
+        self.namespace == other.namespace
+            && self.revision == other.revision
+            && self.service_account == other.service_account
+            && match (&self.owner, &other.owner) {
+                (Some(ours), Some(theirs)) => ours == theirs,
+                (None, None) => self.service_account == other.service_account,
+                _ => false,
+            }
+    }
+}
+
 /// Storage class configuration (directory, space limits, and retention).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -230,13 +283,26 @@ fn has_active_staging(revision_dir: &Path) -> bool {
     })
 }
 
-fn remove_revision_dir(dir: &Path) -> Result<u64> {
-    let bytes = directory_bytes(dir);
-    fs::remove_dir_all(dir).with_context(|| format!("remove {}", dir.display()))?;
+fn remove_revision_dir(dir: &Path) -> Result<Option<u64>> {
+    let active = activities()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("active revision lock poisoned"))?;
+    if active.contains_key(dir) || has_active_staging(dir) || !dir.exists() {
+        return Ok(None);
+    }
+    let class = dir
+        .ancestors()
+        .nth(3)
+        .context("revision has no class directory")?;
+    let trash = class.join(format!(".evict-{}", uuid::Uuid::new_v4()));
+    fs::rename(dir, &trash).with_context(|| format!("retire {}", dir.display()))?;
+    drop(active);
+    let bytes = directory_bytes(&trash);
+    fs::remove_dir_all(&trash).with_context(|| format!("remove {}", trash.display()))?;
     for emptied in dir.ancestors().skip(1).take(2) {
         let _ = fs::remove_dir(emptied);
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 impl Class {
@@ -372,7 +438,9 @@ impl Class {
                 if !over {
                     continue;
                 }
-                let freed = remove_revision_dir(dir)?;
+                let Some(freed) = remove_revision_dir(dir)? else {
+                    continue;
+                };
                 alive[idx] = false;
                 if let Some(entry) = ns_held.get_mut(ns) {
                     *entry = entry.saturating_sub(freed);
@@ -401,7 +469,9 @@ impl Class {
                 if !over {
                     break;
                 }
-                let freed = remove_revision_dir(dir)?;
+                let Some(freed) = remove_revision_dir(dir)? else {
+                    continue;
+                };
                 alive[idx] = false;
                 total = total.saturating_sub(freed);
                 evicted.push(Eviction {
@@ -422,7 +492,9 @@ impl Class {
                 if free_bytes(&self.dir)? >= min_free {
                     break;
                 }
-                let freed = remove_revision_dir(dir)?;
+                let Some(freed) = remove_revision_dir(dir)? else {
+                    continue;
+                };
                 alive[idx] = false;
                 evicted.push(Eviction {
                     revision: revision.clone(),
@@ -472,7 +544,22 @@ impl Class {
             if now.duration_since(last_used(&dir)?).unwrap_or_default() <= kept {
                 continue;
             }
-            let bytes = remove_revision_dir(&dir)?;
+            let active = activities()
+                .lock()
+                .map_err(|_| anyhow::anyhow!("active revision lock poisoned"))?;
+            if active.contains_key(&dir)
+                || now.duration_since(last_used(&dir)?).unwrap_or_default() <= kept
+            {
+                continue;
+            }
+            let trash = self.dir.join(format!(".evict-{}", uuid::Uuid::new_v4()));
+            fs::rename(&dir, &trash).with_context(|| format!("retire {}", dir.display()))?;
+            drop(active);
+            let bytes = directory_bytes(&trash);
+            fs::remove_dir_all(&trash).with_context(|| format!("remove {}", trash.display()))?;
+            for emptied in dir.ancestors().skip(1).take(2) {
+                let _ = fs::remove_dir(emptied);
+            }
             removed.push((revision, bytes));
         }
         Ok(removed)
@@ -562,7 +649,63 @@ impl Classes {
             fs::create_dir_all(&class.dir)
                 .with_context(|| format!("create {} for class {name}", class.dir.display()))?;
         }
+        let mut roots = Vec::<PathBuf>::new();
+        for class in classes.values_mut() {
+            class.dir = fs::canonicalize(&class.dir)?;
+            ensure!(
+                !roots
+                    .iter()
+                    .any(|root| class.dir.starts_with(root) || root.starts_with(&class.dir)),
+                "store classes must not overlap"
+            );
+            fs::set_permissions(&class.dir, fs::Permissions::from_mode(0o700))?;
+            roots.push(class.dir.clone());
+        }
         Ok(Self(classes))
+    }
+
+    /// One daemon may manage a store at a time. Hold these locks until exit.
+    pub fn lock(&self) -> Result<Vec<File>> {
+        self.0
+            .values()
+            .map(|class| {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .open(class.dir.join(".node.lock"))?;
+                rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                    .with_context(|| format!("another daemon is using {}", class.dir.display()))?;
+                Ok(file)
+            })
+            .collect()
+    }
+
+    /// Called only after locking the stores and before starting any workload or peer work.
+    pub fn clean_interrupted(&self) -> Result<()> {
+        for class in self.0.values() {
+            for (name, path) in subdirectories(&class.dir) {
+                if name
+                    .strip_prefix(".evict-")
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                {
+                    remove_tree(&path)?;
+                }
+            }
+            for (_, dir) in revisions(&class.dir) {
+                for (name, path) in subdirectories(&dir) {
+                    if ["incoming-", "stale-", "condemning-"]
+                        .iter()
+                        .any(|prefix| name.strip_prefix(prefix).is_some_and(valid_part))
+                    {
+                        remove_tree(&path)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The class a pod named, or the default when it named none.
@@ -711,7 +854,38 @@ fn json_lines(attempts: &[&Attempt]) -> Result<Vec<u8>> {
     Ok(lines)
 }
 
+fn activities() -> &'static Mutex<BTreeMap<PathBuf, usize>> {
+    static ACTIVE: OnceLock<Mutex<BTreeMap<PathBuf, usize>>> = OnceLock::new();
+    ACTIVE.get_or_init(Mutex::default)
+}
+
+/// Keeps retention from deleting a checkpoint during capture, restore or transfer.
+pub struct ActiveRevision(PathBuf);
+impl ActiveRevision {
+    pub fn pin(dir: &Path) -> Result<Self> {
+        *activities()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("active revision lock poisoned"))?
+            .entry(dir.to_path_buf())
+            .or_default() += 1;
+        Ok(Self(dir.to_path_buf()))
+    }
+}
+impl Drop for ActiveRevision {
+    fn drop(&mut self) {
+        if let Ok(mut active) = activities().lock()
+            && let Some(count) = active.get_mut(&self.0)
+        {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.0);
+            }
+        }
+    }
+}
+
 pub struct RevisionStore {
+    _active: ActiveRevision,
     dir: PathBuf,
     revision: RevisionKey,
     pod: String,
@@ -724,12 +898,19 @@ pub struct RevisionStore {
 impl RevisionStore {
     /// Opening a revision for a pod counts as using it.
     pub fn open(store: &Path, revision: &RevisionKey, pod_uid: &str) -> Result<Self> {
+        ensure!(
+            valid_part(pod_uid),
+            "pod UID must be one path component: {pod_uid:?}"
+        );
         let dir = revision.dir(store);
+        let active = ActiveRevision::pin(&dir)?;
         fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         File::create(dir.join(USED))
             .and_then(|used| used.set_modified(SystemTime::now()))
             .with_context(|| format!("mark {} used", dir.display()))?;
         Ok(Self {
+            _active: active,
             staging: dir.join(format!("incoming-{pod_uid}")),
             failure: dir.join(format!("failed-{pod_uid}")),
             stale: dir.join(format!("stale-{pod_uid}")),
@@ -996,10 +1177,180 @@ impl RevisionStore {
     }
 }
 
+/// Reservations count the full upper bound until publication. Counting bytes
+/// already written twice is conservative and prevents concurrent oversubscription.
+#[derive(Default)]
+pub struct Budgets(Mutex<Vec<Reserved>>);
+struct Reserved {
+    id: u64,
+    dir: PathBuf,
+    namespace: String,
+    bytes: u64,
+    device: u64,
+}
+
+pub struct Reservation {
+    budgets: Arc<Budgets>,
+    id: u64,
+    class: Class,
+    namespace: String,
+    bytes: u64,
+}
+
+impl Budgets {
+    pub fn reserve(
+        self: &Arc<Self>,
+        class: &Class,
+        revision: &RevisionKey,
+        bytes: u64,
+    ) -> Result<Arc<Reservation>> {
+        ensure!(bytes > 0, "checkpoint reservation must be positive");
+        let device = fs::metadata(&class.dir)?.dev();
+        let mut held = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("storage budget lock poisoned"))?;
+        let sum = |same_namespace: bool| -> Result<u64> {
+            held.iter()
+                .filter(|entry| {
+                    if same_namespace {
+                        entry.dir == class.dir && entry.namespace == revision.namespace()
+                    } else {
+                        entry.device == device
+                    }
+                })
+                .try_fold(0u64, |sum, entry| {
+                    sum.checked_add(entry.bytes).context("reservation overflow")
+                })
+        };
+        let floor = class
+            .min_free_gib
+            .checked_mul(1 << 30)
+            .context("free-space limit overflow")?;
+        let needed = sum(false)?
+            .checked_add(bytes)
+            .and_then(|n| n.checked_add(floor))
+            .context("reservation overflow")?;
+        ensure_room(&class.dir, needed)?;
+        if let Some(limit) = class.namespace_limit_bytes() {
+            let used = directory_bytes(&class.dir.join(revision.namespace()));
+            let total = used
+                .checked_add(sum(true)?)
+                .and_then(|n| n.checked_add(bytes))
+                .context("namespace usage overflow")?;
+            ensure!(
+                total <= limit,
+                "namespace {} cannot reserve {bytes} bytes: usage and reservations would exceed {limit}",
+                revision.namespace()
+            );
+        }
+        if let Some(limit) = class.store_limit_bytes() {
+            let reserved = held
+                .iter()
+                .filter(|entry| entry.dir == class.dir)
+                .try_fold(0u64, |sum, entry| {
+                    sum.checked_add(entry.bytes).context("reservation overflow")
+                })?;
+            let total = directory_bytes(&class.dir)
+                .checked_add(reserved)
+                .and_then(|n| n.checked_add(bytes))
+                .context("store usage overflow")?;
+            ensure!(
+                total <= limit,
+                "store cannot reserve {bytes} bytes: usage and reservations would exceed {limit}"
+            );
+        }
+        let id = held
+            .iter()
+            .map(|entry| entry.id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .context("reservation ID overflow")?;
+        held.push(Reserved {
+            id,
+            dir: class.dir.clone(),
+            namespace: revision.namespace().to_string(),
+            bytes,
+            device,
+        });
+        Ok(Arc::new(Reservation {
+            budgets: Arc::clone(self),
+            id,
+            class: class.clone(),
+            namespace: revision.namespace().to_string(),
+            bytes,
+        }))
+    }
+}
+
+impl Reservation {
+    #[cfg(feature = "nixl")]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn check(&self, staging: &Path) -> Result<()> {
+        let written = directory_bytes(staging);
+        ensure!(
+            written <= self.bytes,
+            "checkpoint grew to {written} bytes beyond its {} byte reservation",
+            self.bytes
+        );
+        ensure_room(
+            &self.class.dir,
+            self.class.min_free_gib.saturating_mul(1 << 30),
+        )?;
+        if let Some(limit) = self.class.namespace_limit_bytes() {
+            ensure!(
+                directory_bytes(&self.class.dir.join(&self.namespace)) <= limit,
+                "namespace storage budget exceeded"
+            );
+        }
+        if let Some(limit) = self.class.store_limit_bytes() {
+            ensure!(
+                directory_bytes(&self.class.dir) <= limit,
+                "store storage budget exceeded"
+            );
+        }
+        Ok(())
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Ok(mut held) = self.budgets.0.lock() {
+            held.retain(|entry| entry.id != self.id);
+        }
+    }
+}
+
+/// Poll external writers as well as validating the result before publication.
+/// Filesystem quotas are still needed to prevent bursts between these checks.
+pub async fn within_budget<T>(
+    reservation: &Reservation,
+    staging: &Path,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::pin!(work);
+    let mut check = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            result = &mut work => {
+                let result = result?;
+                reservation.check(staging)?;
+                return Ok(result);
+            }
+            _ = check.tick() => reservation.check(staging)?,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
     use anyhow::anyhow;
@@ -1048,6 +1399,63 @@ mod tests {
             .set_modified(used)
             .unwrap();
         key.dir(store)
+    }
+
+    #[test]
+    fn lru_keeps_active_restore_and_transfer_revisions() {
+        let dir = scratch("lru-active");
+        let limited = Class {
+            store_limit_gib: Some(1),
+            ..class(&dir)
+        };
+        let image = held(&dir, "serving/qwen/aaa", 16, 10);
+        File::create(image.join("image/pages-2.img"))
+            .unwrap()
+            .set_len(2 << 30)
+            .unwrap();
+        let active = super::ActiveRevision::pin(&image).unwrap();
+        assert!(limited.evict_lru(None).unwrap().is_empty());
+        assert!(image.exists());
+        drop(active);
+        assert_eq!(limited.evict_lru(None).unwrap().len(), 1);
+        assert!(!image.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reservations_share_the_store_quota_across_namespaces() {
+        let dir = scratch("reserve-store");
+        fs::create_dir_all(&dir).unwrap();
+        let limited = Class {
+            store_limit_gib: Some(1),
+            ..class(&dir)
+        };
+        let budgets = Arc::new(super::Budgets::default());
+        let first = budgets
+            .reserve(&limited, &revision("one/qwen/aaa"), 600 << 20)
+            .unwrap();
+        assert!(
+            budgets
+                .reserve(&limited, &revision("two/qwen/bbb"), 600 << 20)
+                .is_err()
+        );
+        drop(first);
+        assert!(
+            budgets
+                .reserve(&limited, &revision("two/qwen/bbb"), 600 << 20)
+                .is_ok()
+        );
+        let unlimited = Class {
+            namespace_limit_gib: Some(0),
+            store_limit_gib: Some(0),
+            ..class(&dir)
+        };
+        assert!(
+            budgets
+                .reserve(&unlimited, &revision("two/qwen/bbb"), 1)
+                .is_ok()
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1986,5 +2394,107 @@ mod tests {
             Some(good)
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn reservations_prevent_concurrent_namespace_oversubscription() {
+        let dir = scratch("reservations");
+        fs::create_dir_all(&dir).unwrap();
+        let mut class = class(&dir);
+        class.namespace_limit_gib = Some(1);
+        let budgets = Arc::new(super::Budgets::default());
+        let first = revision("team/model/aaa");
+        let second = revision("team/model/bbb");
+        let size = 600 * 1024 * 1024;
+        let held = budgets.reserve(&class, &first, size).unwrap();
+        assert!(budgets.reserve(&class, &second, size).is_err());
+        let in_flight = Arc::clone(&held);
+        drop(held);
+        assert!(
+            budgets.reserve(&class, &second, size).is_err(),
+            "worker still holds its reservation"
+        );
+        drop(in_flight);
+        let _next = budgets.reserve(&class, &second, size).unwrap();
+        assert!(budgets.reserve(&class, &first, u64::MAX).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_capture_over_its_reservation_is_never_accepted() {
+        let dir = scratch("oversized");
+        fs::create_dir_all(&dir).unwrap();
+        let key = revision("team/model/aaa");
+        let store = RevisionStore::open(&dir, &key, "pod").unwrap();
+        fs::create_dir_all(store.staging_dir()).unwrap();
+        let budgets = Arc::new(super::Budgets::default());
+        let held = budgets.reserve(&class(&dir), &key, 1024).unwrap();
+        let write = async {
+            File::create(store.staging_dir().join("pages.img"))
+                .unwrap()
+                .set_len(1025)
+                .unwrap();
+            Ok(())
+        };
+        assert!(
+            super::within_budget(&held, store.staging_dir(), write)
+                .await
+                .is_err()
+        );
+        assert!(!store.image_ready());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retention_skips_active_checkpoints_until_the_last_reader_leaves() {
+        let dir = scratch("active-retention");
+        let store = RevisionStore::open(&dir, &revision("team/model/aaa"), "pod").unwrap();
+        let mut class = class(&dir);
+        class.retain_hours = Some(1);
+        let later = SystemTime::now() + Duration::from_secs(7200);
+        let reader = super::ActiveRevision::pin(&store.dir).unwrap();
+        assert!(class.sweep(later).unwrap().is_empty());
+        drop(store);
+        assert!(class.sweep(later).unwrap().is_empty());
+        drop(reader);
+        assert_eq!(class.sweep(later).unwrap().len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_startup_is_exclusive_private_and_cleans_only_interrupted_work() {
+        let dir = scratch("store-startup");
+        let classes = Classes::load(class(&dir), None).unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let owner = classes.lock().unwrap();
+        assert!(classes.lock().is_err());
+        let key = revision("team/model/aaa");
+        let store = RevisionStore::open(&dir, &key, "pod").unwrap();
+        fs::create_dir_all(store.staging_dir()).unwrap();
+        fs::write(store.staging_dir().join("pages.img"), b"partial").unwrap();
+        fs::create_dir_all(store.image_dir()).unwrap();
+        fs::write(store.image_dir().join("pages.img"), b"published").unwrap();
+        // Startup cleanup is performed before any readers are created.
+        drop(store);
+        classes.clean_interrupted().unwrap();
+        assert!(!key.dir(&dir).join("incoming-pod").exists());
+        assert_eq!(
+            fs::read(key.image_dir(&dir).join("pages.img")).unwrap(),
+            b"published"
+        );
+        drop(owner);
+        assert!(classes.lock().is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_invalid_pod_uid_never_creates_a_directory() {
+        let dir = scratch("hostile-uid");
+        for uid in ["", "..", "../outside", "a/b", "/absolute", ".hidden"] {
+            assert!(RevisionStore::open(&dir, &revision("team/model/aaa"), uid).is_err());
+            assert!(!dir.exists());
+        }
     }
 }

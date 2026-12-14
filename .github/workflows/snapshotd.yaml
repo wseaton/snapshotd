@@ -52,6 +52,22 @@ jobs:
       - run: cargo clippy --locked --workspace --benches --tests --examples -- -D warnings
       - run: cargo test --locked --workspace
 
+  dependencies:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: daemon
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon
+      - run: cargo install cargo-audit --version 0.22.2 --locked
+      - run: cargo audit
+
   e2e:
     needs: check
     runs-on: ubuntu-latest
@@ -80,11 +96,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
+      - run: docker build --target nixl-check -f images/snapshotd/Dockerfile .
       - run: sudo sysctl -w fs.inotify.max_user_instances=8192 fs.inotify.max_user_watches=1048576
       - run: daemon/e2e/peers.sh
 
   image:
-    needs: [check, e2e, e2e-disaggregated, e2e-peers]
+    needs: [check, dependencies, e2e, e2e-disaggregated, e2e-peers]
     runs-on: ubuntu-latest
     permissions:
       contents: read

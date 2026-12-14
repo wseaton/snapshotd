@@ -11,23 +11,95 @@
 //!   State            what has happened so far, for a daemon that restarted
 //!   Fail             exit, so the container starts over
 //! ```
+//!
+//! Only the node daemon may talk to the shim, and only one connection at a
+//! time. The daemon runs in the node's PID namespace, so the kernel reports
+//! its PID to the shim as 0; every process of the container has a PID here,
+//! and its connections are closed unanswered.
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result};
 use clap::Parser;
 use rustix::process::{Pid, Signal, WaitOptions};
-use snapshotd_shim::{Reply, Request, SERVER_LOG, SOCKET};
+use snapshotd_shim::{Phase, Reply, Request, SERVER_LOG, SOCKET};
 
+const MAX_REQUEST: usize = 8192;
 const TICK: Duration = Duration::from_millis(100);
 const PROBE: Duration = Duration::from_millis(200);
 const READY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+#[derive(Debug, thiserror::Error)]
+enum ShimError {
+    #[error("the server was already started")]
+    AlreadyStarted,
+    #[error("{pid} is not a process ID")]
+    NotAPid { pid: i32 },
+    #[error("the server is running; only a released or unstarted one is replaced")]
+    StillRunning,
+    #[error("process {pid} is gone")]
+    Gone { pid: i32 },
+    #[error("process {pid} is a child of {parent}, not of the shim")]
+    NotAChild { pid: i32, parent: i32 },
+    #[error("process {pid} is in session {session}; a server leads its own")]
+    NotASessionLeader { pid: i32, session: i32 },
+}
+
+/// What `/proc/<pid>/stat` says about a process's parent and session.
+#[derive(Debug, PartialEq, Eq)]
+struct Lineage {
+    parent: i32,
+    session: i32,
+}
+
+impl Lineage {
+    /// The fields after the command name, which may itself hold spaces and
+    /// parentheses: state, parent, process group, session.
+    fn parse(stat: &str) -> Option<Self> {
+        let (_, rest) = stat.rsplit_once(") ")?;
+        let mut fields = rest.split(' ');
+        let parent = fields.nth(1)?.parse().ok()?;
+        let session = fields.nth(1)?.parse().ok()?;
+        Some(Self { parent, session })
+    }
+
+    fn of(pid: i32) -> Option<Self> {
+        Self::parse(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    }
+}
+
+/// The PID of the process at the other end of `stream`, in this process's
+/// PID namespace; 0 for one outside it.
+fn peer_pid(stream: &UnixStream) -> io::Result<i32> {
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the buffer is a ucred, its length is given, and both live
+    // across the call.
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut credentials).cast(),
+            &mut length,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(credentials.pid)
+}
 
 #[derive(Parser)]
 #[command(name = "snapshotd-shim")]
@@ -48,6 +120,13 @@ struct Args {
     /// Seconds to wait for the node daemon before starting the server without it.
     #[arg(long, default_value_t = 30)]
     daemon_wait_s: u64,
+    /// Answer processes of this PID namespace as the node daemon, which only
+    /// a test that plays the daemon wants.
+    #[arg(long, hide = true)]
+    trust_local_peers: bool,
+    /// Seconds allowed for graceful termination before killing the server group.
+    #[arg(long, default_value_t = 10)]
+    shutdown_timeout_s: u64,
     /// The server's command line.
     #[arg(last = true, required = true)]
     command: Vec<String>,
@@ -58,7 +137,7 @@ enum Server {
     NotStarted,
     Running(Pid),
     /// Stopped for a checkpoint; a restored one follows.
-    Released,
+    Released(Option<Pid>),
 }
 
 struct Daemon {
@@ -71,6 +150,8 @@ struct Shim {
     listener: UnixListener,
     daemon: Option<Daemon>,
     daemon_seen: bool,
+    disconnected: Option<Instant>,
+    operation_deadline: Option<Instant>,
     server: Server,
     ready: Option<TcpListener>,
     log: Option<File>,
@@ -122,6 +203,8 @@ impl Shim {
             listener,
             daemon: None,
             daemon_seen: false,
+            disconnected: None,
+            operation_deadline: None,
             server: Server::NotStarted,
             ready: None,
             log: None,
@@ -132,7 +215,7 @@ impl Shim {
 
     fn start(&mut self) -> Result<Pid> {
         if self.server != Server::NotStarted {
-            bail!("the server was already started");
+            return Err(ShimError::AlreadyStarted.into());
         }
         let log = OpenOptions::new()
             .create(true)
@@ -172,23 +255,46 @@ impl Shim {
 
     fn handle(&mut self, request: Request) -> Reply {
         let outcome = match request {
+            Request::Begin { lease_seconds } => {
+                if lease_seconds == 0
+                    || lease_seconds > 86400
+                    || self.operation_deadline.is_some()
+                    || self.ready.is_some()
+                {
+                    Ok(Reply::Refused {
+                        reason: "invalid or already active operation lease".to_string(),
+                    })
+                } else {
+                    self.operation_deadline =
+                        Some(Instant::now() + Duration::from_secs(lease_seconds));
+                    Ok(Reply::Done)
+                }
+            }
             Request::Start => self.start().map(|pid| Reply::Started {
                 pid: pid.as_raw_nonzero().get(),
             }),
             Request::Release => {
-                self.server = Server::Released;
+                let Server::Running(pid) = self.server else {
+                    return Reply::Refused {
+                        reason: "only a running server can be released".to_string(),
+                    };
+                };
+                self.ready = None;
+                self.server = Server::Released(Some(pid));
                 Ok(Reply::Done)
             }
-            Request::Adopt { pid } => Pid::from_raw(pid)
-                .ok_or_else(|| anyhow!("{pid} is not a process ID"))
-                .map(|pid| {
+            Request::Adopt { pid } => match self.adoptable(pid) {
+                Ok(pid) => {
                     self.server = Server::Running(pid);
-                    Reply::Done
-                }),
+                    Ok(Reply::Done)
+                }
+                Err(error) => Err(error.into()),
+            },
             Request::Serving => self.serve().map(|()| Reply::Done),
             Request::State => Ok(Reply::State {
                 started: self.server != Server::NotStarted,
                 serving: self.ready.is_some(),
+                phase: self.phase(),
             }),
             Request::Fail => {
                 self.failed = true;
@@ -200,31 +306,107 @@ impl Shim {
         })
     }
 
+    fn phase(&self) -> Phase {
+        if self.ready.is_some() {
+            return Phase::Serving;
+        }
+        if matches!(self.server, Server::Released(_)) {
+            return Phase::Released;
+        }
+        if self.operation_deadline.is_some() {
+            return Phase::Operating;
+        }
+        match self.server {
+            Server::NotStarted => Phase::Waiting,
+            Server::Running(_) => Phase::Running,
+            Server::Released(_) => Phase::Released,
+        }
+    }
+
+    /// A restored server: a child of the shim that leads its own session,
+    /// replacing a server that was released or never started.
+    fn adoptable(&self, raw: i32) -> Result<Pid, ShimError> {
+        if matches!(self.server, Server::Running(_)) {
+            return Err(ShimError::StillRunning);
+        }
+        let pid = Pid::from_raw(raw).ok_or(ShimError::NotAPid { pid: raw })?;
+        let lineage = Lineage::of(raw).ok_or(ShimError::Gone { pid: raw })?;
+        let shim = rustix::process::getpid().as_raw_nonzero().get();
+        if lineage.parent != shim {
+            return Err(ShimError::NotAChild {
+                pid: raw,
+                parent: lineage.parent,
+            });
+        }
+        if lineage.session != raw {
+            return Err(ShimError::NotASessionLeader {
+                pid: raw,
+                session: lineage.session,
+            });
+        }
+        Ok(pid)
+    }
+
+    /// Take `stream` as the daemon's connection if it is the daemon's and no
+    /// other is open; otherwise close it.
+    fn admit(&mut self, stream: UnixStream) -> Result<()> {
+        self.hear_daemon()?;
+        if self.daemon.is_some() {
+            println!("shim: refused a connection while the node daemon's is open");
+            return Ok(());
+        }
+        match peer_pid(&stream) {
+            Ok(0) => {}
+            Ok(_) if self.args.trust_local_peers => {}
+            Ok(pid) => {
+                println!("shim: refused a connection from process {pid} of this container");
+                return Ok(());
+            }
+            Err(error) => {
+                println!("shim: refused a connection whose peer is unknown: {error}");
+                return Ok(());
+            }
+        }
+        stream.set_nonblocking(true)?;
+        self.daemon = Some(Daemon {
+            stream,
+            unread: Vec::new(),
+        });
+        self.daemon_seen = true;
+        self.disconnected = None;
+        Ok(())
+    }
+
     fn serve(&mut self) -> Result<()> {
+        if !matches!(self.server, Server::Running(_)) {
+            return Err(ShimError::StillRunning.into());
+        }
         if self.ready.is_none() {
             let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, self.args.ready_port));
             let ready = TcpListener::bind(address)
                 .with_context(|| format!("open the readiness port {address}"))?;
             ready.set_nonblocking(true)?;
             self.ready = Some(ready);
+            self.operation_deadline = None;
             println!("shim: serving");
         }
         Ok(())
     }
 
+    /// Answer the daemon, then take a new connection if that one closed.
     fn talk_to_daemon(&mut self) -> Result<()> {
-        match self.listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(true)?;
-                self.daemon = Some(Daemon {
-                    stream,
-                    unread: Vec::new(),
-                });
-                self.daemon_seen = true;
+        self.hear_daemon()?;
+        for _ in 0..16 {
+            match self.listener.accept() {
+                Ok((stream, _)) => self.admit(stream)?,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error).context("accept the node daemon"),
             }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error).context("accept the node daemon"),
         }
+        self.hear_daemon()
+    }
+
+    fn hear_daemon(&mut self) -> Result<()> {
         let Some(mut daemon) = self.daemon.take() else {
             return Ok(());
         };
@@ -232,7 +414,13 @@ impl Shim {
         let open = loop {
             match daemon.stream.read(&mut chunk) {
                 Ok(0) => break false,
-                Ok(read) => daemon.unread.extend_from_slice(&chunk[..read]),
+                Ok(read) => {
+                    daemon.unread.extend_from_slice(&chunk[..read]);
+                    if daemon.unread.len() > MAX_REQUEST {
+                        println!("shim: refused oversized daemon input");
+                        return Ok(());
+                    }
+                }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break true,
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(_) => break false,
@@ -249,6 +437,7 @@ impl Shim {
             let mut line = serde_json::to_vec(&reply)?;
             line.push(b'\n');
             daemon.stream.set_nonblocking(false)?;
+            daemon.stream.set_write_timeout(Some(PROBE))?;
             let written = daemon.stream.write_all(&line);
             daemon.stream.set_nonblocking(true)?;
             if written.is_err() {
@@ -267,6 +456,9 @@ impl Shim {
         loop {
             match rustix::process::wait(WaitOptions::NOHANG) {
                 Ok(Some((pid, status))) => {
+                    if self.server == Server::Released(Some(pid)) {
+                        self.server = Server::Released(None);
+                    }
                     if self.server == Server::Running(pid) {
                         let code = status
                             .exit_status()
@@ -284,8 +476,32 @@ impl Shim {
     }
 
     fn without_a_daemon(&mut self) -> Result<()> {
-        if self.daemon_seen {
+        if self.ready.is_some() {
             return Ok(());
+        }
+        if self
+            .operation_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            println!("shim: operation lease expired; restarting the container");
+            self.failed = true;
+            return Ok(());
+        }
+        if self.daemon_seen {
+            if self.daemon.is_some() {
+                self.disconnected = None;
+                return Ok(());
+            }
+            let since = *self.disconnected.get_or_insert_with(Instant::now);
+            if since.elapsed() < Duration::from_secs(self.args.daemon_wait_s) {
+                return Ok(());
+            }
+            if self.server != Server::NotStarted || self.operation_deadline.is_some() {
+                println!("shim: node daemon disappeared during startup; restarting the container");
+                self.failed = true;
+                return Ok(());
+            }
+            self.daemon_seen = false;
         }
         if self.server == Server::NotStarted
             && self.began.elapsed() >= Duration::from_secs(self.args.daemon_wait_s)
@@ -304,7 +520,10 @@ impl Shim {
 
     fn answer_probes(&self) {
         let Some(ready) = &self.ready else { return };
-        while let Ok((mut probe, _)) = ready.accept() {
+        for _ in 0..16 {
+            let Ok((mut probe, _)) = ready.accept() else {
+                break;
+            };
             let _ = probe.set_nonblocking(false);
             let _ = probe.set_read_timeout(Some(PROBE));
             let _ = probe.set_write_timeout(Some(PROBE));
@@ -328,28 +547,40 @@ impl Shim {
         if log.metadata()?.len() < position {
             log.seek(SeekFrom::Start(0))?;
         }
-        std::io::copy(log, &mut std::io::stdout().lock()).context("copy the server's log")?;
+        std::io::copy(&mut log.take(64 * 1024), &mut std::io::stdout().lock())
+            .context("copy the server's log")?;
         Ok(())
     }
 
     fn stop_server(&self) {
-        if let Server::Running(pid) = self.server {
+        if let Server::Running(pid) | Server::Released(Some(pid)) = self.server {
             let _ = rustix::process::kill_process_group(pid, Signal::TERM);
         }
     }
 
     fn run(mut self) -> Result<i32> {
         let mut stopping = false;
+        let mut stop_deadline = None;
         loop {
             if terminated_within(TICK) && !stopping {
                 println!("shim: terminating");
                 stopping = true;
+                stop_deadline =
+                    Some(Instant::now() + Duration::from_secs(self.args.shutdown_timeout_s));
                 self.stop_server();
                 if !matches!(self.server, Server::Running(_)) {
                     return Ok(0);
                 }
             }
-            self.talk_to_daemon()?;
+            if stop_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                if let Server::Running(pid) | Server::Released(Some(pid)) = self.server {
+                    let _ = rustix::process::kill_process_group(pid, Signal::KILL);
+                }
+                return Ok(0);
+            }
+            if !stopping {
+                self.talk_to_daemon()?;
+            }
             let exited = self.reap()?;
             self.copy_log()?;
             if self.failed {

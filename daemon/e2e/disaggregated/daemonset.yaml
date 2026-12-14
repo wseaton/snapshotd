@@ -18,3 +18,4 @@ spec:
             - --store-dir=/store
             - --tools-dir=/tools
             - --min-free-gib=1
+            - --max-checkpoint-gib=1

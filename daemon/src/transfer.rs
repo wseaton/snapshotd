@@ -156,16 +156,20 @@ fn send(stream: &Mutex<impl Write>, message: &Message) -> Result<()> {
         .context("write control message")
 }
 
+const MAX_CONTROL_BYTES: u64 = 8 * 1024 * 1024;
+
 fn receive(reader: &mut impl BufRead) -> Result<Message> {
-    let mut line = String::new();
+    let mut line = Vec::new();
+    reader
+        .take(MAX_CONTROL_BYTES + 1)
+        .read_until(b'\n', &mut line)
+        .context("read control message")?;
+    ensure!(!line.is_empty(), "control connection closed");
     ensure!(
-        reader
-            .read_line(&mut line)
-            .context("read control message")?
-            > 0,
-        "control connection closed"
+        line.len() as u64 <= MAX_CONTROL_BYTES,
+        "oversized transfer control message"
     );
-    serde_json::from_str(&line).with_context(|| format!("parse control message {line:?}"))
+    serde_json::from_slice(&line).context("parse transfer control message")
 }
 
 /// The registered region and the NIXL objects that use it. Every NIXL call
@@ -606,6 +610,7 @@ fn drive_transfers(
     let mut in_flight_count = 0usize;
     let mut workers_done = false;
     let mut idle_polls = 0u32;
+    let mut last_progress = Instant::now();
 
     let post_slot = |slot: usize,
                      len: usize,
@@ -634,12 +639,15 @@ fn drive_transfers(
     loop {
         let mut progressed = false;
         if in_flight_count == 0 && !workers_done {
-            match posts.recv() {
+            match posts.recv_timeout(Duration::from_secs(60)) {
                 Ok((slot, len)) => {
                     post_slot(slot, len, &mut in_flight, &mut in_flight_count)?;
                     progressed = true;
                 }
-                Err(_) => workers_done = true,
+                Err(mpsc::RecvTimeoutError::Disconnected) => workers_done = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    bail!("transfer workers stopped making progress")
+                }
             }
         }
         loop {
@@ -675,7 +683,12 @@ fn drive_transfers(
         if workers_done && in_flight_count == 0 {
             return Ok(());
         }
+        ensure!(
+            progressed || last_progress.elapsed() < Duration::from_secs(60),
+            "NIXL transfer stopped making progress"
+        );
         if progressed {
+            last_progress = Instant::now();
             idle_polls = 0;
         } else if idle_polls < 8 {
             idle_polls += 1;
@@ -861,7 +874,17 @@ pub fn receive_directory(
     let (stream, _) = listener.accept().context("accept the sender")?;
     drop(listener);
     stream.set_nodelay(true)?;
-    let received = receive_over(stream, dir, direct, hold.mmap, arena, None, None, trace)?;
+    let received = receive_over(
+        stream,
+        dir,
+        ReceiveOptions {
+            direct,
+            mapped: hold.mmap,
+            arena,
+            trace,
+            ..Default::default()
+        },
+    )?;
     let Some(store) = received else {
         return Ok(());
     };
@@ -878,19 +901,34 @@ pub fn receive_directory(
     image::serve_forever(&store, &image::serve_socket(dir)?)
 }
 
+#[derive(Default)]
+pub struct ReceiveOptions<'a> {
+    pub max_bytes: Option<u64>,
+    pub direct: bool,
+    pub mapped: bool,
+    pub arena: Option<Arena>,
+    pub endpoint: Option<&'a Endpoint>,
+    pub key: Option<&'a TransferKey>,
+    pub trace: Option<PathBuf>,
+}
+
 /// Receive a checkpoint from `stream` into `dir` (or into `arena` when held in
 /// memory). When `key` is set, every chunk must authenticate under it. When
 /// `endpoint` is `None`, a temporary endpoint sized to the sender's pool is created.
 pub fn receive_over(
     stream: impl Control,
     dir: &Path,
-    direct: bool,
-    mapped: bool,
-    arena: Option<Arena>,
-    endpoint: Option<&Endpoint>,
-    key: Option<&TransferKey>,
-    trace: Option<PathBuf>,
+    options: ReceiveOptions<'_>,
 ) -> Result<Option<Store>> {
+    let ReceiveOptions {
+        max_bytes,
+        direct,
+        mapped,
+        arena,
+        endpoint,
+        key,
+        trace,
+    } = options;
     let trace = Trace::new(trace, "receiver");
     let written = AtomicU64::new(0);
     let names = Mutex::new(Vec::<String>::new());
@@ -908,7 +946,18 @@ pub fn receive_over(
     else {
         bail!("the sender did not start with Hello");
     };
-    ensure_room(dir, files.iter().map(|entry| entry.size).sum())?;
+    let declared = files.iter().try_fold(0u64, |total, entry| {
+        total
+            .checked_add(entry.size)
+            .context("checkpoint size overflow")
+    })?;
+    if let Some(limit) = max_bytes {
+        ensure!(
+            declared <= limit,
+            "peer checkpoint exceeds its byte reservation"
+        );
+    }
+    ensure_room(dir, declared)?;
     let handles = files
         .iter()
         .map(|entry| {
@@ -1036,11 +1085,24 @@ pub fn receive_over(
                         slot < pool.slots && len <= pool.slot_bytes(),
                         "chunk out of range"
                     );
+                    if max_bytes.is_some() {
+                        let entry = files.get(file).context("chunk names an undeclared file")?;
+                        ensure!(
+                            offset
+                                .checked_add(len as u64)
+                                .is_some_and(|end| end <= entry.size),
+                            "chunk exceeds declared file size"
+                        );
+                    }
                     queues[slot]
                         .send((Job { file, offset, len }, tag))
                         .map_err(|_| anyhow!("the writer for slot {slot} stopped"))?;
                 }
                 Message::Open { file, path } => {
+                    ensure!(
+                        max_bytes.is_none(),
+                        "peer checkpoint contains undeclared files"
+                    );
                     let opened = Arc::new(if arena.is_some() {
                         Destination::Memory(Mutex::new(BTreeMap::new()))
                     } else {
@@ -1330,4 +1392,54 @@ pub fn stream_capture(
         })
     );
     trace.write()
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn an_oversized_peer_checkpoint_is_rejected_before_file_allocation() {
+        let dir =
+            std::env::temp_dir().join(format!("snapshotd-transfer-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        send(
+            &Mutex::new(sender),
+            &Message::Hello {
+                pool: Pool {
+                    slots: 1,
+                    slot_mib: 1,
+                },
+                metadata: String::new(),
+                files: vec![FileEntry {
+                    path: "pages.img".into(),
+                    size: 1025,
+                    mode: 0o600,
+                }],
+            },
+        )
+        .unwrap();
+        let error = match receive_over(
+            receiver,
+            &dir,
+            ReceiveOptions {
+                max_bytes: Some(1024),
+                ..Default::default()
+            },
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("oversized checkpoint accepted"),
+        };
+        assert!(format!("{error:#}").contains("reservation"));
+        assert!(!dir.join("pages.img").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn transfer_control_frames_are_bounded() {
+        let data = vec![b'x'; MAX_CONTROL_BYTES as usize + 1];
+        let error = receive(&mut std::io::Cursor::new(data)).unwrap_err();
+        assert!(format!("{error:#}").contains("oversized"));
+    }
 }

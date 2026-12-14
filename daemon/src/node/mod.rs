@@ -16,6 +16,8 @@
 //! ```
 mod criu;
 pub mod environment;
+pub mod fingerprint;
+mod identity;
 mod layout;
 pub mod manifest;
 mod pod;
@@ -36,13 +38,15 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
+use crate::access::{self, Subject, Verdict};
 use crate::cri::{Runtime, Sandbox};
 use crate::cuda::Gpu;
 use crate::encrypt::{self, StoreKey};
 use crate::metrics::{self, How, InFlightState, Metrics, Step};
 use crate::node::environment::Environment;
+use crate::node::identity::PodIdentity;
 use crate::node::manifest::{ImageId, Manifest, NO_IMAGE_ID, Refusal};
-use crate::node::pod::Pod;
+use crate::node::pod::{CaptureIdentity, Pod};
 use crate::node::process::{HostPid, PodPid};
 use crate::node::report::{seconds, short_id};
 use crate::node::shim::ShimClient;
@@ -51,7 +55,10 @@ use crate::node::step::StepFailed;
 use crate::peer::{self, Peers};
 use crate::podresources;
 #[cfg(feature = "nixl")]
+use crate::store::Reservation;
+#[cfg(feature = "nixl")]
 use crate::store::directory_bytes;
+use crate::store::{Attestation, Budgets, within_budget};
 use crate::store::{
     Class, Classes, CondemnAfter, DEFAULT_CLASS, Eviction, RevisionKey, RevisionStore, Workload,
 };
@@ -179,7 +186,7 @@ pub struct Args {
     )]
     group_size_annotation: String,
     /// Seconds between looks at the runtime's pods.
-    #[arg(long, env = "SNAPSHOTD_POLL_S", default_value_t = 2)]
+    #[arg(long, env = "SNAPSHOTD_POLL_S", default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=30))]
     poll_s: u64,
     /// Seconds a pod's server container may take to start.
     #[arg(long, env = "SNAPSHOTD_CONTAINER_TIMEOUT_S", default_value_t = 600)]
@@ -190,6 +197,16 @@ pub struct Args {
     /// Seconds a server may take to cold boot.
     #[arg(long, env = "SNAPSHOTD_BOOT_TIMEOUT_S", default_value_t = 3600)]
     boot_timeout_s: u64,
+    /// Maximum seconds for a pod's complete startup/checkpoint/restore operation.
+    #[arg(long, env = "SNAPSHOTD_OPERATION_TIMEOUT_S", default_value_t = 5400,
+        value_parser = clap::value_parser!(u64).range(1..=86390))]
+    operation_timeout_s: u64,
+    /// Upper bound reserved for each checkpoint capture or peer pull, in GiB.
+    #[arg(long, env = "SNAPSHOTD_MAX_CHECKPOINT_GIB", default_value_t = 64, value_parser = clap::value_parser!(u64).range(1..=1048576))]
+    max_checkpoint_gib: u64,
+    /// Simultaneous checkpoint/restore operations on this node.
+    #[arg(long, env = "SNAPSHOTD_MAX_OPERATIONS", default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=1024))]
+    max_operations: u32,
     /// Seconds before a pod that could not be handled is tried again.
     #[arg(long, env = "SNAPSHOTD_RETRY_S", default_value_t = 10)]
     retry_s: u64,
@@ -222,6 +239,9 @@ pub struct Args {
 }
 
 struct Node {
+    budgets: Arc<Budgets>,
+    operations: tokio::sync::Semaphore,
+    api: Option<kube::Client>,
     args: Args,
     environment: Environment,
     classes: Classes,
@@ -561,15 +581,51 @@ async fn ensure_room_with_eviction(
     }
 }
 
+/// Resolve identity and authorization before reading or creating a checkpoint.
+async fn authorize(node: &Node, sandbox: &Sandbox) -> Result<(RevisionKey, Attestation)> {
+    let api = node.api.as_ref().ok_or(identity::IdentityError::NoClient)?;
+    let identity = PodIdentity::of(api, sandbox).await?;
+    let mut keyed = sandbox.clone();
+    if let Some(owner) = &identity.owner {
+        keyed
+            .labels
+            .insert(node.args.label.clone(), owner.name.clone());
+    }
+    let revision = node.args.labels().revision_of(&keyed)?;
+    let subject = Subject::service_account(&identity.namespace, &identity.service_account);
+    match access::may_read(api, &subject, &revision).await? {
+        Verdict::Allowed => Ok((revision.clone(), identity.attestation(&revision))),
+        Verdict::Denied(reason) => Err(access::AccessError::Denied {
+            user: subject.user,
+            revision: revision.to_string(),
+            reason,
+        }
+        .into()),
+    }
+}
+
+/// Missing, malformed and foreign attestations never reach CRIU or retirement.
+fn identity_refusal(store: &RevisionStore, expected: &Attestation) -> Option<String> {
+    if !store.image_ready() {
+        return None;
+    }
+    match Manifest::load(&store.image_dir()) {
+        Ok(manifest) => manifest.identity_refusal(expected),
+        Err(error) => Some(format!("cannot verify checkpoint identity: {error:#}")),
+    }
+}
+
 #[cfg(feature = "nixl")]
 async fn pull_from_peers(
     peers: &Arc<Peers>,
     class_name: &str,
     class: &Class,
-    revision: &RevisionKey,
     store: &RevisionStore,
     metrics: &Metrics,
+    expected: &Attestation,
+    reservation: &Arc<Reservation>,
 ) -> Result<()> {
+    let revision = store.revision();
     if let Err(error) = ensure_room_with_eviction(metrics, class_name, class, revision).await {
         warn!(
             class = class_name,
@@ -583,7 +639,7 @@ async fn pull_from_peers(
     let asked = Instant::now();
     let condemned = store.condemned()?;
     match peers
-        .pull(class_name, class, revision, store, &condemned)
+        .pull(class_name, class, store, &condemned, expected, reservation)
         .await?
     {
         Some(peer) => info!(
@@ -767,10 +823,41 @@ async fn bring_up(
         "new pod"
     );
     pod.mount_tools().await?;
-    let revision = match args.labels().revision_of(sandbox) {
-        Ok(revision) => revision,
-        Err(error) => return cold_boot_only(node, pod, shim, format!("{error:#}")).await,
+    let authorized = tokio::time::timeout(Duration::from_secs(10), authorize(node, sandbox))
+        .await
+        .context("workload identity/authorization timed out")
+        .and_then(|result| result);
+    let (revision, mut attestation) = match authorized {
+        Ok(authorized) => authorized,
+        Err(error) => {
+            let reason = format!("{error:#}");
+            warn!(security = "checkpoint-access-denied", %reason, "checkpoint access denied; cold booting");
+            return cold_boot_only(node, pod, shim, reason).await;
+        }
     };
+    let fingerprint = tokio::time::timeout(Duration::from_secs(30), async {
+        let client = node
+            .api
+            .as_ref()
+            .context("Kubernetes API client required")?;
+        let mut runtime = Runtime::connect(&args.runtime_socket).await?;
+        fingerprint::of(client, &mut runtime, sandbox, &args.container, pod.init().0).await
+    })
+    .await
+    .context("workload fingerprint resolution timed out")
+    .and_then(|result| result);
+    match fingerprint {
+        Ok(value) => attestation.fingerprint = Some(value),
+        Err(error) => {
+            return cold_boot_only(
+                node,
+                pod,
+                shim,
+                format!("immutable workload fingerprint unavailable: {error:#}"),
+            )
+            .await;
+        }
+    }
     info!(%revision, "keyed the pod's revision");
     let named = sandbox.annotations.get(&args.class_annotation);
     let class_name = named.map(String::as_str).unwrap_or(DEFAULT_CLASS);
@@ -784,7 +871,19 @@ async fn bring_up(
         );
         return cold_boot_only(node, pod, shim, because).await;
     }
-    let store = RevisionStore::open(&class.dir, &revision, &sandbox.uid)?;
+    let _slot = node
+        .operations
+        .acquire()
+        .await
+        .context("operation slots closed")?;
+    let store = match RevisionStore::open(&class.dir, &revision, &sandbox.uid) {
+        Ok(store) => store,
+        Err(error) => return cold_boot_only(node, pod, shim, format!("{error:#}")).await,
+    };
+    if let Some(reason) = identity_refusal(&store, &attestation) {
+        warn!(security = "foreign-checkpoint", %revision, %reason, "checkpoint identity refused");
+        return cold_boot_only(node, pod, shim, reason).await;
+    }
     if !store.failed_before()
         && let Image::Usable(image) =
             Image::of_with_key(&store, pod.gpus(), &node.environment, node.store_key_id())?
@@ -800,10 +899,36 @@ async fn bring_up(
     {
         let _in_flight = node.metrics.in_flight(InFlightState::Pull);
         let asked = Instant::now();
-        pull_from_peers(peers, class_name, class, &revision, &store, &node.metrics).await?;
+        let reservation =
+            match node
+                .budgets
+                .reserve(class, &revision, args.max_checkpoint_gib << 30)
+            {
+                Ok(reservation) => reservation,
+                Err(error) => return cold_boot_only(node, pod, shim, format!("{error:#}")).await,
+            };
+        let _staging = StagingGuard::new(&store);
+        within_budget(
+            &reservation,
+            store.staging_dir(),
+            pull_from_peers(
+                peers,
+                class_name,
+                class,
+                &store,
+                &node.metrics,
+                &attestation,
+                &reservation,
+            ),
+        )
+        .await?;
         if store.image_ready() {
             node.metrics.stepped(Step::Pull, asked.elapsed());
         }
+    }
+    // Another pod may have published while this one waited for the revision.
+    if let Some(reason) = identity_refusal(&store, &attestation) {
+        return cold_boot_only(node, pod, shim, reason).await;
     }
     match plan_for(
         &store,
@@ -825,7 +950,7 @@ async fn bring_up(
             drop(guard);
             cold_boot_only(node, pod, shim, because).await
         }
-        Plan::Capture => capture(node, pod, shim, class_name, class, &store).await,
+        Plan::Capture => capture(node, pod, shim, class_name, class, &store, &attestation).await,
         Plan::Recapture(because) => {
             warn!(
                 because,
@@ -834,7 +959,7 @@ async fn bring_up(
             );
             store.retire_image()?;
             store.record_recapture(&node.environment)?;
-            capture(node, pod, shim, class_name, class, &store).await
+            capture(node, pod, shim, class_name, class, &store, &attestation).await
         }
     }
 }
@@ -877,14 +1002,23 @@ async fn capture(
     class_name: &str,
     class: &Class,
     store: &RevisionStore,
+    attestation: &Attestation,
 ) -> Result<Served> {
+    let reservation =
+        match node
+            .budgets
+            .reserve(class, store.revision(), node.args.max_checkpoint_gib << 30)
+        {
+            Ok(reservation) => reservation,
+            Err(error) => return cold_boot_only(node, pod, shim, format!("{error:#}")).await,
+        };
     let _in_flight = node.metrics.in_flight(InFlightState::Capture);
     info!("cold booting; this pod gives the revision its checkpoint");
     let (server, control, _) = cold_boot(node, pod, shim).await?;
     store.clear_staging()?;
     let mut guard = StagingGuard::new(store);
     let staging = store.staging_dir();
-    let cycled = async {
+    let cycled = within_budget(&reservation, staging, async {
         let asked = Instant::now();
         pod.checkpoint(
             control,
@@ -893,7 +1027,10 @@ async fn capture(
             staging,
             class,
             store.revision(),
-            &node.environment,
+            CaptureIdentity {
+                environment: &node.environment,
+                attestation,
+            },
             &node.metrics,
         )
         .await?;
@@ -902,7 +1039,7 @@ async fn capture(
         let restored = pod.restore(staging, None, &node.metrics).await?;
         node.metrics.stepped(Step::Restore, asked.elapsed());
         Ok(restored)
-    }
+    })
     .await;
     adopt_or_give_up(node, cycled, pod, store, None, shim).await?;
     if let Some(key) = &node.store_key {
@@ -970,34 +1107,54 @@ async fn look_after(node: &Node, sandbox: &Sandbox) -> Result<()> {
         debug!("already serving, nothing to do");
         return Ok(());
     }
-    let allotted = podresources::gpus(
-        &args.pod_resources_socket,
-        &sandbox.namespace,
-        &sandbox.name,
-        &args.container,
-    )
-    .await?;
-    let control = args.control(sandbox, runtime.address(sandbox).await?);
-    let pod = Pod::new(init, control, &args.pod, &allotted)?;
-    let served = if progress.started {
-        info!("the server was started before this daemon; waiting for it to run");
-        let boot = Duration::from_secs(args.boot_timeout_s);
-        let (control, state) = Control::connect_when_up(pod.control(), boot).await?;
-        if state == Lifecycle::Prepared {
-            pod.resume(control, &node.metrics).await?;
-        }
-        Served::StartedEarlier
-    } else {
-        bring_up(node, sandbox, &pod, &mut shim).await?
+    if matches!(
+        progress.phase,
+        snapshotd_shim::Phase::Operating
+            | snapshotd_shim::Phase::Released
+            | snapshotd_shim::Phase::Unknown
+    ) {
+        let _ = shim.fail().await;
+        anyhow::bail!("interrupted or legacy shim operation; restarting the container");
+    }
+    shim.begin(args.operation_timeout_s + 10).await?;
+    let operation = async {
+        let allotted = podresources::gpus(
+            &args.pod_resources_socket,
+            &sandbox.namespace,
+            &sandbox.name,
+            &args.container,
+        )
+        .await?;
+        let control = args.control(sandbox, runtime.address(sandbox).await?);
+        let pod = Pod::new(init, control, &args.pod, &allotted)?;
+        let served = if progress.started {
+            info!("the server was started before this daemon; waiting for it to run");
+            let boot = Duration::from_secs(args.boot_timeout_s);
+            let (control, state) = Control::connect_when_up(pod.control(), boot).await?;
+            if state == Lifecycle::Prepared {
+                pod.resume(control, &node.metrics).await?;
+            }
+            Served::StartedEarlier
+        } else {
+            bring_up(node, sandbox, &pod, &mut shim).await?
+        };
+        shim.serving().await?;
+        info!(seconds = %seconds(seen), how = %served, "serving");
+        node.metrics.served(
+            &sandbox.namespace,
+            &workload_of(node, sandbox),
+            served.how(),
+        );
+        Ok(())
     };
-    shim.serving().await?;
-    info!(seconds = %seconds(seen), how = %served, "serving");
-    node.metrics.served(
-        &sandbox.namespace,
-        &workload_of(node, sandbox),
-        served.how(),
-    );
-    Ok(())
+    let result = tokio::time::timeout(Duration::from_secs(args.operation_timeout_s), operation)
+        .await
+        .context("pod operation timed out")
+        .and_then(|result| result);
+    if result.is_err() {
+        let _ = shim.fail().await;
+    }
+    result
 }
 
 fn workload_of(node: &Node, sandbox: &Sandbox) -> String {
@@ -1056,14 +1213,19 @@ fn watch(node: Arc<Node>, sandbox: Sandbox) -> JoinHandle<()> {
     let span = info_span!("pod", id = short_id(&sandbox.name));
     tokio::spawn(
         async move {
-            while let Err(error) = look_after(&node, &sandbox).await {
-                error!(
-                    error = %format!("{error:#}").replace('\n', "; "),
-                    "gave up on this pod for now"
-                );
-                node.metrics
-                    .failed(&sandbox.namespace, &workload_of(&node, &sandbox));
-                sleep(Duration::from_secs(node.args.retry_s)).await;
+            loop {
+                if let Err(error) = look_after(&node, &sandbox).await {
+                    error!(
+                        error = %format!("{error:#}").replace('\n', "; "),
+                        "gave up on this pod for now"
+                    );
+                    node.metrics
+                        .failed(&sandbox.namespace, &workload_of(&node, &sandbox));
+                    sleep(Duration::from_secs(node.args.retry_s)).await;
+                } else {
+                    // A container can restart without its sandbox changing.
+                    sleep(Duration::from_secs(node.args.poll_s)).await;
+                }
             }
         }
         .instrument(span),
@@ -1081,6 +1243,8 @@ async fn serve(args: Args) -> Result<()> {
         },
         args.classes_file.as_deref(),
     )?;
+    let _store_locks = classes.lock()?;
+    classes.clean_interrupted()?;
     ensure!(
         args.pod.tools_dir.join("criu").is_file(),
         "no criu in {}",
@@ -1117,6 +1281,15 @@ async fn serve(args: Args) -> Result<()> {
     let metrics = Arc::new(Metrics::default());
     metrics::start(args.metrics_listen, Arc::clone(&metrics)).await?;
     let node = Arc::new(Node {
+        budgets: Arc::new(Budgets::default()),
+        operations: tokio::sync::Semaphore::new(args.max_operations as usize),
+        api: match kube::Client::try_default().await {
+            Ok(api) => Some(api),
+            Err(error) => {
+                warn!(%error, "Kubernetes identity client unavailable; workloads will cold boot");
+                None
+            }
+        },
         #[cfg(feature = "nixl")]
         peers: Peers::start(
             &args.peers,
@@ -1139,8 +1312,8 @@ async fn serve(args: Args) -> Result<()> {
         &args.timeslice,
         &args.runtime_socket,
         Arc::clone(&node.metrics),
-    )?;
-    node.metrics.set_ready(true);
+    )
+    .await?;
     info!(
         label = %args.label,
         classes = %node.classes,
@@ -1150,19 +1323,25 @@ async fn serve(args: Args) -> Result<()> {
     );
     let mut watched: HashMap<String, JoinHandle<()>> = HashMap::new();
     let mut looked = None::<Instant>;
+    let mut sweep: Option<JoinHandle<()>> = None;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
-        if looked.is_none_or(|at| at.elapsed() >= Duration::from_secs(args.sweep_s)) {
-            look_at_stores(&node).await;
+        if looked.is_none_or(|at| at.elapsed() >= Duration::from_secs(args.sweep_s))
+            && sweep.as_ref().is_none_or(|task| task.is_finished())
+        {
+            let stores = Arc::clone(&node);
+            sweep = Some(tokio::spawn(async move { look_at_stores(&stores).await }));
             looked = Some(Instant::now());
         }
         match runtime.sandboxes(&args.label).await {
             Ok(sandboxes) => {
+                node.metrics.set_ready(true);
                 watched.retain(|id, task| {
                     let here = sandboxes.iter().any(|sandbox| &sandbox.id == id);
                     if !here {
                         task.abort();
                     }
-                    here
+                    here && !task.is_finished()
                 });
                 for sandbox in sandboxes {
                     watched
@@ -1170,9 +1349,24 @@ async fn serve(args: Args) -> Result<()> {
                         .or_insert_with(|| watch(Arc::clone(&node), sandbox));
                 }
             }
-            Err(error) => warn!(error = %format_args!("{error:#}"), "could not list pods"),
+            Err(error) => {
+                node.metrics.set_ready(false);
+                warn!(error = %format_args!("{error:#}"), "could not list pods");
+            }
         }
-        sleep(Duration::from_secs(args.poll_s)).await;
+        tokio::select! {
+            _ = sleep(Duration::from_secs(args.poll_s)) => continue,
+            _ = terminate.recv() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
+        node.metrics.set_ready(false);
+        for task in watched.into_values() {
+            task.abort();
+        }
+        if let Some(task) = sweep {
+            task.abort();
+        }
+        return Ok(());
     }
 }
 
@@ -1182,11 +1376,13 @@ pub fn run(args: Args) -> Result<()> {
     unsafe {
         peer::configure_ucx_devices(&args.peers);
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("start the runtime")?
-        .block_on(serve(args))
+        .context("start the runtime")?;
+    let result = runtime.block_on(serve(args));
+    runtime.shutdown_timeout(Duration::from_secs(10));
+    result
 }
 
 #[cfg(test)]
@@ -1663,6 +1859,7 @@ mod tests {
     ) {
         fs::create_dir_all(store.image_dir().join("img")).unwrap();
         Manifest {
+            attestation: None,
             image,
             root: PodPid(57),
             gpus: gpus(minors),
@@ -1826,6 +2023,9 @@ mod tests {
     fn node(dir: &std::path::Path, environment: Environment) -> Node {
         let args = defaults();
         Node {
+            budgets: Arc::new(crate::store::Budgets::default()),
+            operations: tokio::sync::Semaphore::new(2),
+            api: None,
             classes: Classes::load(
                 Class {
                     dir: dir.to_path_buf(),
@@ -1859,6 +2059,86 @@ mod tests {
         let lock_b = node.revision_turn(&rev_b).unwrap();
         assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
         assert!(!Arc::ptr_eq(&lock_a1, &lock_b));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn authorization_uses_api_identity_and_fails_closed() {
+        use http_body_util::{BodyExt, Full};
+        use hyper::{Request, Response, body::Bytes};
+        use serde_json::json;
+
+        let sandbox = sandbox(&[
+            ("snapshot.llm-d.ai/workload", "spoofed-label"),
+            ("pod-template-hash", "abc"),
+        ]);
+        let dir = std::env::temp_dir().join(format!("snapshotd-authz-{}", std::process::id()));
+        let mut node = node(&dir, environment());
+        assert!(super::authorize(&node, &sandbox).await.is_err());
+        for (allowed, unavailable, replaced) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let service = tower::service_fn(
+                move |request: Request<kube::client::Body>| async move {
+                    if unavailable {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionRefused,
+                            "API down",
+                        ));
+                    }
+                    let response = match request.uri().path() {
+                        "/api/v1/namespaces/serving/pods/pod" => json!({
+                            "apiVersion":"v1", "kind":"Pod",
+                            "metadata":{"name":"pod", "namespace":"serving",
+                                "uid": if replaced { "new-pod" } else { "uid" },
+                                "ownerReferences":[{"apiVersion":"apps/v1", "kind":"Deployment",
+                                    "name":"real-workload", "uid":"owner-uid", "controller":true}]},
+                            "spec":{"containers":[], "serviceAccountName":"workload-sa"}
+                        }),
+                        "/apis/apps/v1/namespaces/serving/deployments/real-workload" => json!({
+                            "apiVersion":"meta.k8s.io/v1", "kind":"PartialObjectMetadata",
+                            "metadata":{"name":"real-workload", "uid":"owner-uid"}
+                        }),
+                        "/apis/authorization.k8s.io/v1/subjectaccessreviews" => {
+                            let body = request.into_body().collect().await.unwrap().to_bytes();
+                            let review: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            assert_eq!(
+                                review["spec"]["user"],
+                                "system:serviceaccount:serving:workload-sa"
+                            );
+                            assert_eq!(
+                                review["spec"]["resourceAttributes"]["name"],
+                                "real-workload"
+                            );
+                            assert_eq!(
+                                review["spec"]["resourceAttributes"]["namespace"],
+                                "serving"
+                            );
+                            json!({"apiVersion":"authorization.k8s.io/v1", "kind":"SubjectAccessReview",
+                            "spec":review["spec"], "status":{"allowed":allowed}})
+                        }
+                        path => panic!("unexpected API path {path}"),
+                    };
+                    Ok(Response::new(Full::new(Bytes::from(response.to_string()))))
+                },
+            );
+            node.api = Some(kube::Client::new(service, "serving"));
+            let result = super::authorize(&node, &sandbox).await;
+            if allowed && !unavailable && !replaced {
+                let (revision, attestation) = result.unwrap();
+                assert_eq!(revision.to_string(), "serving/real-workload/abc");
+                assert_eq!(attestation.owner.unwrap().uid, "owner-uid");
+                assert_eq!(attestation.service_account, "workload-sa");
+            } else {
+                assert!(
+                    result.is_err(),
+                    "denial, outage and UID replacement fail closed"
+                );
+            }
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

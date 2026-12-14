@@ -14,9 +14,13 @@ spec:
           size: 1
           workerTemplate:
             metadata:
+              annotations:
+                snapshot.llm-d.ai/model-digest: none
               labels:
                 snapshot.llm-d.ai/workload: stand-in-pd
             spec:
+              automountServiceAccountToken: false
+              enableServiceLinks: false
               terminationGracePeriodSeconds: 2
               containers:
                 - name: main
@@ -39,9 +43,13 @@ spec:
           size: 1
           workerTemplate:
             metadata:
+              annotations:
+                snapshot.llm-d.ai/model-digest: none
               labels:
                 snapshot.llm-d.ai/workload: stand-in-pd
             spec:
+              automountServiceAccountToken: false
+              enableServiceLinks: false
               terminationGracePeriodSeconds: 2
               containers:
                 - name: main
@@ -71,9 +79,13 @@ spec:
     size: 2
     workerTemplate:
       metadata:
+        annotations:
+          snapshot.llm-d.ai/model-digest: none
         labels:
           snapshot.llm-d.ai/workload: stand-in-group
       spec:
+        automountServiceAccountToken: false
+        enableServiceLinks: false
         terminationGracePeriodSeconds: 2
         containers:
           - name: main
