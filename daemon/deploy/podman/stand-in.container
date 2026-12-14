@@ -1,0 +1,19 @@
+[Unit]
+Description=Standalone snapshotd CPU demonstration workload
+Wants=snapshotd.service
+After=snapshotd.service
+
+[Container]
+Image=localhost/snapshotd-podman-workload:dev
+ContainerName=snapshotd-model-a
+Entrypoint=snapshotd-shim
+Exec=-- stand-in serve
+# Identical process inputs allow checkpoint reuse by another registered instance.
+PodmanArgs=--hostname=snapshotd-model --no-hosts --dns=none
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

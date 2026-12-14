@@ -15,6 +15,18 @@ capture/restore, corruption recovery, workload authorization and fingerprint che
 The peer suite exercises NIXL over TCP, topology selection, namespace permissions,
 audience checks, grant revocation and simultaneous transfers.
 
+For standalone rootful Podman, with no Kubernetes runtime operations:
+
+```sh
+bash daemon/e2e/podman.sh
+```
+
+This builds the `podman` daemon and `podman-test-workload` UBI 10 targets, then checks
+capture/restore, policy-derived identity, changed-input refusal and live grant
+revocation. `SKIP_BUILD=1` reuses both images, and `IMAGE`/`WORKLOAD_IMAGE` select
+them. The current Podman connection must be rootful and point to the daemon's Linux
+host. See [standalone setup](../deploy/podman/README.md) for policy and Quadlets.
+
 LWS gives different ordinals distinct hostnames and leader addresses. The disaggregated
 suite verifies cold boots for those differing fingerprints, matching restores when an
 ordinal is replaced, separate role/revision stores, and multi-pod-group refusal.

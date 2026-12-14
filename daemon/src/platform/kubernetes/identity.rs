@@ -16,8 +16,8 @@ use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind};
 
-use crate::cri::Sandbox;
-use crate::store::{Attestation, Owner, RevisionKey};
+use crate::platform::{Sandbox, WorkloadIdentity};
+use crate::store::Owner;
 
 /// Controllers that only stand between a pod and the object that owns its
 /// template: (group, kind, resource).
@@ -36,8 +36,6 @@ const DEFAULT_SERVICE_ACCOUNT: &str = "default";
 
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
-    #[error("this daemon has no Kubernetes API client")]
-    NoClient,
     #[error("unsupported controller reference: {0}")]
     UnsupportedController(String),
     #[error("read {kind} {namespace}/{name}")]
@@ -72,73 +70,53 @@ pub enum IdentityError {
     TooDeep,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PodIdentity {
-    pub namespace: String,
-    pub name: String,
-    pub uid: String,
-    pub service_account: String,
-    /// `None` for a pod that no controller owns.
-    pub owner: Option<Owner>,
-}
-
-impl PodIdentity {
-    pub async fn of(client: &kube::Client, sandbox: &Sandbox) -> Result<Self, IdentityError> {
-        let namespace = &sandbox.namespace;
-        let pod = Api::<Pod>::namespaced(client.clone(), namespace)
-            .get(&sandbox.name)
-            .await
-            .map_err(|source| IdentityError::Read {
-                kind: "Pod".to_string(),
-                namespace: namespace.clone(),
-                name: sandbox.name.clone(),
-                source: Box::new(source),
-            })?;
-        let service_account = pod
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.service_account_name.clone())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| DEFAULT_SERVICE_ACCOUNT.to_string());
-        let metadata = pod.metadata;
-        let uid = metadata.uid.clone().unwrap_or_default();
-        if uid.is_empty() || uid != sandbox.uid {
-            return Err(IdentityError::PodReplaced {
-                namespace: namespace.clone(),
-                name: sandbox.name.clone(),
-                in_api: uid,
-                on_node: sandbox.uid.clone(),
-            });
-        }
-        let owner = owner_of(namespace, metadata, |reference, resource| {
-            let api = Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &resource);
-            async move {
-                api.get_metadata(&reference.name)
-                    .await
-                    .map(|partial| partial.metadata)
-            }
-        })
-        .await?;
-        Ok(Self {
+pub async fn identity(
+    client: &kube::Client,
+    sandbox: &Sandbox,
+) -> Result<WorkloadIdentity, IdentityError> {
+    let namespace = &sandbox.namespace;
+    let pod = Api::<Pod>::namespaced(client.clone(), namespace)
+        .get(&sandbox.name)
+        .await
+        .map_err(|source| IdentityError::Read {
+            kind: "Pod".to_string(),
             namespace: namespace.clone(),
             name: sandbox.name.clone(),
-            uid,
-            service_account,
-            owner,
-        })
+            source: Box::new(source),
+        })?;
+    let service_account = pod
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.service_account_name.clone())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| DEFAULT_SERVICE_ACCOUNT.to_string());
+    let metadata = pod.metadata;
+    let uid = metadata.uid.clone().unwrap_or_default();
+    if uid.is_empty() || uid != sandbox.uid {
+        return Err(IdentityError::PodReplaced {
+            namespace: namespace.clone(),
+            name: sandbox.name.clone(),
+            in_api: uid,
+            on_node: sandbox.uid.clone(),
+        });
     }
-
-    pub fn attestation(&self, revision: &RevisionKey) -> Attestation {
-        Attestation {
-            fingerprint: None,
-            namespace: self.namespace.clone(),
-            pod: self.name.clone(),
-            uid: self.uid.clone(),
-            service_account: self.service_account.clone(),
-            owner: self.owner.clone(),
-            revision: revision.to_string(),
+    let owner = owner_of(namespace, metadata, |reference, resource| {
+        let api = Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &resource);
+        async move {
+            api.get_metadata(&reference.name)
+                .await
+                .map(|partial| partial.metadata)
         }
-    }
+    })
+    .await?;
+    Ok(WorkloadIdentity {
+        subject: super::access::service_account(namespace, &service_account),
+        namespace: namespace.clone(),
+        name: sandbox.name.clone(),
+        uid,
+        service_account,
+        owner,
+    })
 }
 
 fn controller(metadata: &ObjectMeta) -> Result<Option<&OwnerReference>, IdentityError> {
@@ -256,7 +234,8 @@ fn terminal(reference: &OwnerReference) -> Result<ApiResource, IdentityError> {
 mod tests {
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 
-    use crate::node::identity::{IdentityError, PodIdentity, owner_of};
+    use super::{IdentityError, owner_of};
+    use crate::platform::WorkloadIdentity;
     use crate::store::Owner;
 
     fn reference(api_version: &str, kind: &str, name: &str, controller: bool) -> OwnerReference {
@@ -556,7 +535,8 @@ mod tests {
 
     #[test]
     fn a_pod_attests_to_its_identity_and_revision() {
-        let identity = PodIdentity {
+        let identity = WorkloadIdentity {
+            subject: crate::platform::kubernetes::access::service_account("serving", "qwen"),
             namespace: "serving".to_string(),
             name: "qwen3-8b-7b9f694bf8-zw7mr".to_string(),
             uid: "pod-uid".to_string(),
