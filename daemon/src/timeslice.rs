@@ -15,7 +15,7 @@
 //! while its processes are checkpointed, idle otherwise.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -26,10 +26,10 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::access::{self, Subject};
-use crate::cri::Runtime;
+use crate::access::{self, Authorizer, Subject};
 use crate::cuda::{self, Driver, GpuMap, Phase};
 use crate::metrics::{Action, Metrics, Outcome};
+use crate::platform::Platform;
 
 #[allow(clippy::all)]
 pub mod pb {
@@ -67,6 +67,12 @@ pub struct Args {
     /// Finished operations kept for GetOperation.
     #[arg(long, env = "SNAPSHOTD_TIMESLICE_OPERATIONS", default_value_t = 1024)]
     timeslice_operations: usize,
+}
+
+impl Args {
+    pub fn job_label(&self) -> &str {
+        &self.timeslice_job_label
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,9 +155,9 @@ struct Book {
 }
 
 struct Agent {
-    api: kube::Client,
+    authorizer: Arc<dyn Authorizer>,
+    platform: Arc<dyn Platform>,
     args: Args,
-    runtime_socket: PathBuf,
     nvml: Arc<Nvml>,
     metrics: Arc<Metrics>,
     book: Mutex<Book>,
@@ -201,7 +207,7 @@ impl Agent {
 
     async fn jobs(&self, namespace: &str) -> Result<BTreeMap<String, Seen>> {
         let label = &self.args.timeslice_job_label;
-        let mut runtime = Runtime::connect(&self.runtime_socket).await?;
+        let mut runtime = self.platform.runtime().await?;
         let mut roots: BTreeMap<String, Vec<i32>> = BTreeMap::new();
         for sandbox in runtime.sandboxes(label).await? {
             if sandbox.namespace != namespace {
@@ -392,14 +398,15 @@ impl Agent {
                 .and_then(|v| v.to_str().ok()),
         )
         .map_err(auth_error)?;
-        access::authenticate(&self.api, token, "snapshotd-timeslice")
+        self.authorizer
+            .authenticate(token, "snapshotd-timeslice")
             .await
             .map_err(auth_error)
     }
 }
 
 async fn permit(
-    client: &kube::Client,
+    authorizer: &dyn Authorizer,
     subject: &Subject,
     job: &str,
     action: &str,
@@ -408,13 +415,13 @@ async fn permit(
     let (namespace, name) = job
         .split_once('/')
         .ok_or_else(|| Status::invalid_argument("qualified job ID required"))?;
-    access::require(
-        client,
-        subject,
-        access::permission(namespace, "timeslicejobs", Some(action), Some(name), verb),
-    )
-    .await
-    .map_err(auth_error)
+    authorizer
+        .require(
+            subject,
+            access::permission(namespace, "timeslicejobs", Some(action), Some(name), verb),
+        )
+        .await
+        .map_err(auth_error)
 }
 
 struct Service(Arc<Agent>);
@@ -429,7 +436,14 @@ impl SnapshotAgentService for Service {
         let request = request.into_inner();
         supported(request.backend_config.as_ref())?;
         let job = named(request.job_id)?;
-        permit(&self.0.api, &subject, &job, "snapshot", "update").await?;
+        permit(
+            self.0.authorizer.as_ref(),
+            &subject,
+            &job,
+            "snapshot",
+            "update",
+        )
+        .await?;
         info!(caller = %subject.user, %job, "authorized time-slice snapshot");
         let operation_id = self.0.begin(Action::Snapshot, job)?;
         Ok(Response::new(pb::SnapshotResponse { operation_id }))
@@ -443,7 +457,14 @@ impl SnapshotAgentService for Service {
         let request = request.into_inner();
         supported(request.backend_config.as_ref())?;
         let job = named(request.job_id)?;
-        permit(&self.0.api, &subject, &job, "restore", "update").await?;
+        permit(
+            self.0.authorizer.as_ref(),
+            &subject,
+            &job,
+            "restore",
+            "update",
+        )
+        .await?;
         info!(caller = %subject.user, %job, "authorized time-slice restore");
         let operation_id = self.0.begin(Action::Restore, job)?;
         Ok(Response::new(pb::RestoreResponse { operation_id }))
@@ -462,7 +483,14 @@ impl SnapshotAgentService for Service {
             .get(&id)
             .map(|op| op.job.clone())
             .ok_or_else(|| Status::not_found("operation not found"))?;
-        permit(&self.0.api, &subject, &job, "operations", "get").await?;
+        permit(
+            self.0.authorizer.as_ref(),
+            &subject,
+            &job,
+            "operations",
+            "get",
+        )
+        .await?;
         let book = self.0.book()?;
         let operation = book
             .operations
@@ -496,25 +524,27 @@ impl SnapshotAgentService for Service {
             .and_then(|v| v.to_str().ok())
             .filter(|v| namespace(v))
             .ok_or_else(|| Status::invalid_argument("x-snapshotd-namespace is required"))?;
-        access::require(
-            &self.0.api,
-            &subject,
-            access::permission(ns, "timeslicejobs", None, None, "list"),
-        )
-        .await
-        .map_err(auth_error)?;
+        self.0
+            .authorizer
+            .require(
+                &subject,
+                access::permission(ns, "timeslicejobs", None, None, "list"),
+            )
+            .await
+            .map_err(auth_error)?;
         let node_metrics = request
             .metadata()
             .get("x-snapshotd-node-metrics")
             .is_some_and(|v| v == "true");
         if node_metrics {
-            access::require(
-                &self.0.api,
-                &subject,
-                access::permission("", "timeslicenodes", None, None, "get"),
-            )
-            .await
-            .map_err(auth_error)?;
+            self.0
+                .authorizer
+                .require(
+                    &subject,
+                    access::permission("", "timeslicenodes", None, None, "get"),
+                )
+                .await
+                .map_err(auth_error)?;
         }
         let jobs = self
             .0
@@ -563,7 +593,7 @@ impl SnapshotAgentService for Service {
     }
 }
 
-pub async fn start(args: &Args, runtime_socket: &Path, metrics: Arc<Metrics>) -> Result<()> {
+pub async fn start(args: &Args, platform: Arc<dyn Platform>, metrics: Arc<Metrics>) -> Result<()> {
     let Some(address) = args.timeslice_listen else {
         return Ok(());
     };
@@ -586,11 +616,9 @@ pub async fn start(args: &Args, runtime_socket: &Path, metrics: Arc<Metrics>) ->
         ));
     let mut server = tonic::transport::Server::builder().tls_config(tls)?;
     let agent = Arc::new(Agent {
-        api: kube::Client::try_default()
-            .await
-            .context("time-slice authorization requires Kubernetes credentials")?,
+        authorizer: platform.authorizer()?,
+        platform,
         args: args.clone(),
-        runtime_socket: runtime_socket.to_path_buf(),
         nvml: Arc::new(cuda::nvml()?),
         metrics,
         book: Mutex::default(),
@@ -715,8 +743,11 @@ mod tests {
                 );
                 let client = kube::Client::new(service, "default");
                 let result = super::permit(
-                    &client,
-                    &crate::access::Subject::service_account("tenant-a", "orchestrator"),
+                    &crate::platform::kubernetes::access::KubernetesAuthorizer(client),
+                    &crate::platform::kubernetes::access::service_account(
+                        "tenant-a",
+                        "orchestrator",
+                    ),
                     "tenant-b/training",
                     action,
                     verb,
@@ -743,7 +774,11 @@ mod tests {
         };
         let error = super::start(
             &args,
-            std::path::Path::new("/unused"),
+            std::sync::Arc::new(crate::platform::kubernetes::Kubernetes::new(
+                None,
+                std::path::PathBuf::new(),
+                std::path::PathBuf::new(),
+            )),
             std::sync::Arc::new(crate::metrics::Metrics::default()),
         )
         .await

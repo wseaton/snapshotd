@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::access::Authorizer;
+use crate::platform::Platform;
 use anyhow::{Context, Result, anyhow, ensure};
-use k8s_openapi::api::core::v1::Node;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -131,23 +132,8 @@ pub unsafe fn configure_ucx_devices(args: &Args) {
     }
 }
 
-/// This node's value for each of `levels`, read from its labels.
-async fn place_of(node: &str, levels: &[String]) -> Result<Place> {
-    let client = kube::Client::try_default()
-        .await
-        .context("reach the Kubernetes API")?;
-    let labels = kube::Api::<Node>::all(client)
-        .get(node)
-        .await
-        .with_context(|| format!("read node {node}"))?
-        .metadata
-        .labels
-        .unwrap_or_default();
-    Ok(Place::of(levels, &labels))
-}
-
 pub struct Peers {
-    api: kube::Client,
+    authorizer: Arc<dyn Authorizer>,
     name: String,
     own_ip: IpAddr,
     identity: Identity,
@@ -169,6 +155,7 @@ pub struct Peers {
 impl Peers {
     pub async fn start(
         args: &Args,
+        platform: Arc<dyn Platform>,
         classes: Classes,
         environment: Environment,
         store_key: Option<Arc<StoreKey>>,
@@ -189,7 +176,7 @@ impl Peers {
         let agent = format!("snapshotd-{own_ip}-{}", std::process::id());
         let place = match &args.node_name {
             Some(node) if !args.topology_levels.is_empty() => {
-                place_of(node, &args.topology_levels).await?
+                Place::of(&args.topology_levels, &platform.node_labels(node).await?)
             }
             _ => Place::default(),
         };
@@ -199,9 +186,7 @@ impl Peers {
             "peer backend must listen on loopback behind the TLS proxy"
         );
         let peers = Arc::new(Self {
-            api: kube::Client::try_default()
-                .await
-                .context("peer authorization requires Kubernetes API credentials")?,
+            authorizer: platform.authorizer()?,
             name: name.clone(),
             own_ip,
             identity: Identity {
@@ -267,8 +252,8 @@ impl Holder for Peers {
     ) -> Result<(), hyper::StatusCode> {
         use crate::access::{self, AccessError};
         let outcome = async {
-            let subject = access::authenticate(&self.api, token, "snapshotd-peers").await?;
-            access::require(&self.api, &subject, access::permission(revision.namespace(), "checkpoints", Some("transfer"), Some(revision.workload().name()), "get")).await?;
+            let subject = self.authorizer.authenticate(token, "snapshotd-peers").await?;
+            self.authorizer.require(&subject, access::permission(revision.namespace(), "checkpoints", Some("transfer"), Some(revision.workload().name()), "get")).await?;
             tracing::debug!(caller = %subject.user, %revision, "authorized peer checkpoint request");
             Ok::<_, AccessError>(())
         }.await;

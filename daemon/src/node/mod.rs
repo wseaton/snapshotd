@@ -17,7 +17,6 @@
 mod criu;
 pub mod environment;
 pub mod fingerprint;
-mod identity;
 mod layout;
 pub mod manifest;
 mod pod;
@@ -38,13 +37,11 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
-use crate::access::{self, Subject, Verdict};
-use crate::cri::{Runtime, Sandbox};
+use crate::access::{self, Verdict};
 use crate::cuda::Gpu;
 use crate::encrypt::{self, StoreKey};
 use crate::metrics::{self, How, InFlightState, Metrics, Step};
 use crate::node::environment::Environment;
-use crate::node::identity::PodIdentity;
 use crate::node::manifest::{ImageId, Manifest, NO_IMAGE_ID, Refusal};
 use crate::node::pod::{CaptureIdentity, Pod};
 use crate::node::process::{HostPid, PodPid};
@@ -53,7 +50,7 @@ use crate::node::shim::ShimClient;
 use crate::node::step::StepFailed;
 #[cfg(feature = "nixl")]
 use crate::peer::{self, Peers};
-use crate::podresources;
+use crate::platform::{ContainerRuntime, Platform, Sandbox};
 #[cfg(feature = "nixl")]
 use crate::store::Reservation;
 #[cfg(feature = "nixl")]
@@ -67,6 +64,24 @@ use crate::vllm::{Control, Endpoint, Lifecycle, Transport};
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Workload platform. Podman uses a rootful local Unix API and local policy.
+    #[arg(
+        long,
+        env = "SNAPSHOTD_PLATFORM",
+        value_enum,
+        default_value = "kubernetes"
+    )]
+    platform: crate::platform::Backend,
+    /// Rootful Podman API socket (used only with --platform podman).
+    #[arg(
+        long,
+        env = "SNAPSHOTD_PODMAN_SOCKET",
+        default_value = "/run/podman/podman.sock"
+    )]
+    podman_socket: PathBuf,
+    /// Root-owned JSON workload registrations and access policy for Podman.
+    #[arg(long, env = "SNAPSHOTD_PODMAN_POLICY")]
+    podman_policy: Option<PathBuf>,
     /// The container runtime's CRI socket.
     #[arg(
         long,
@@ -241,7 +256,7 @@ pub struct Args {
 struct Node {
     budgets: Arc<Budgets>,
     operations: tokio::sync::Semaphore,
-    api: Option<kube::Client>,
+    platform: Arc<dyn Platform>,
     args: Args,
     environment: Environment,
     classes: Classes,
@@ -417,7 +432,7 @@ impl fmt::Display for Served {
 }
 
 async fn container_init(
-    runtime: &mut Runtime,
+    runtime: &mut dyn ContainerRuntime,
     sandbox: &Sandbox,
     name: &str,
     within: Duration,
@@ -583,8 +598,7 @@ async fn ensure_room_with_eviction(
 
 /// Resolve identity and authorization before reading or creating a checkpoint.
 async fn authorize(node: &Node, sandbox: &Sandbox) -> Result<(RevisionKey, Attestation)> {
-    let api = node.api.as_ref().ok_or(identity::IdentityError::NoClient)?;
-    let identity = PodIdentity::of(api, sandbox).await?;
+    let identity = node.platform.identity(sandbox).await?;
     let mut keyed = sandbox.clone();
     if let Some(owner) = &identity.owner {
         keyed
@@ -592,11 +606,16 @@ async fn authorize(node: &Node, sandbox: &Sandbox) -> Result<(RevisionKey, Attes
             .insert(node.args.label.clone(), owner.name.clone());
     }
     let revision = node.args.labels().revision_of(&keyed)?;
-    let subject = Subject::service_account(&identity.namespace, &identity.service_account);
-    match access::may_read(api, &subject, &revision).await? {
+    let subject = &identity.subject;
+    match node
+        .platform
+        .authorizer()?
+        .may_read(subject, &revision)
+        .await?
+    {
         Verdict::Allowed => Ok((revision.clone(), identity.attestation(&revision))),
         Verdict::Denied(reason) => Err(access::AccessError::Denied {
-            user: subject.user,
+            user: subject.user.clone(),
             revision: revision.to_string(),
             reason,
         }
@@ -835,14 +854,11 @@ async fn bring_up(
             return cold_boot_only(node, pod, shim, reason).await;
         }
     };
-    let fingerprint = tokio::time::timeout(Duration::from_secs(30), async {
-        let client = node
-            .api
-            .as_ref()
-            .context("Kubernetes API client required")?;
-        let mut runtime = Runtime::connect(&args.runtime_socket).await?;
-        fingerprint::of(client, &mut runtime, sandbox, &args.container, pod.init().0).await
-    })
+    let fingerprint = tokio::time::timeout(
+        Duration::from_secs(30),
+        node.platform
+            .fingerprint(sandbox, &args.container, pod.init().0),
+    )
     .await
     .context("workload fingerprint resolution timed out")
     .and_then(|result| result);
@@ -1093,9 +1109,9 @@ async fn capture(
 async fn look_after(node: &Node, sandbox: &Sandbox) -> Result<()> {
     let args = &node.args;
     let seen = Instant::now();
-    let mut runtime = Runtime::connect(&args.runtime_socket).await?;
+    let mut runtime = node.platform.runtime().await?;
     let init = container_init(
-        &mut runtime,
+        runtime.as_mut(),
         sandbox,
         &args.container,
         Duration::from_secs(args.container_timeout_s),
@@ -1118,13 +1134,7 @@ async fn look_after(node: &Node, sandbox: &Sandbox) -> Result<()> {
     }
     shim.begin(args.operation_timeout_s + 10).await?;
     let operation = async {
-        let allotted = podresources::gpus(
-            &args.pod_resources_socket,
-            &sandbox.namespace,
-            &sandbox.name,
-            &args.container,
-        )
-        .await?;
+        let allotted = node.platform.gpus(sandbox, &args.container).await?;
         let control = args.control(sandbox, runtime.address(sandbox).await?);
         let pod = Pod::new(init, control, &args.pod, &allotted)?;
         let served = if progress.started {
@@ -1280,19 +1290,48 @@ async fn serve(args: Args) -> Result<()> {
     };
     let metrics = Arc::new(Metrics::default());
     metrics::start(args.metrics_listen, Arc::clone(&metrics)).await?;
+    let platform: Arc<dyn Platform> = match args.platform {
+        crate::platform::Backend::Kubernetes => {
+            ensure!(
+                args.podman_policy.is_none(),
+                "--podman-policy requires --platform podman"
+            );
+            Arc::new(
+                crate::platform::kubernetes::Kubernetes::connect(
+                    args.runtime_socket.clone(),
+                    args.pod_resources_socket.clone(),
+                )
+                .await,
+            )
+        }
+        crate::platform::Backend::Podman => Arc::new(
+            crate::platform::podman::Podman::connect(
+                args.podman_socket.clone(),
+                args.podman_policy
+                    .clone()
+                    .context("--platform podman requires --podman-policy")?,
+                crate::platform::podman::Labels {
+                    workload: args.label.clone(),
+                    revision: args
+                        .revision_label
+                        .first()
+                        .context("Podman requires a revision label")?
+                        .clone(),
+                    job: args.timeslice.job_label().into(),
+                    container: args.container.clone(),
+                },
+            )
+            .await?,
+        ),
+    };
     let node = Arc::new(Node {
         budgets: Arc::new(Budgets::default()),
         operations: tokio::sync::Semaphore::new(args.max_operations as usize),
-        api: match kube::Client::try_default().await {
-            Ok(api) => Some(api),
-            Err(error) => {
-                warn!(%error, "Kubernetes identity client unavailable; workloads will cold boot");
-                None
-            }
-        },
+        platform: Arc::clone(&platform),
         #[cfg(feature = "nixl")]
         peers: Peers::start(
             &args.peers,
+            Arc::clone(&platform),
             classes.clone(),
             environment.clone(),
             store_key.clone(),
@@ -1307,10 +1346,10 @@ async fn serve(args: Args) -> Result<()> {
         args,
     });
     let args = &node.args;
-    let mut runtime = Runtime::connect(&args.runtime_socket).await?;
+    let mut runtime = node.platform.runtime().await?;
     timeslice::start(
         &args.timeslice,
-        &args.runtime_socket,
+        Arc::clone(&node.platform),
         Arc::clone(&node.metrics),
     )
     .await?;
@@ -1318,7 +1357,8 @@ async fn serve(args: Args) -> Result<()> {
         label = %args.label,
         classes = %node.classes,
         tools = %args.pod.tools_dir.display(),
-        runtime = %args.runtime_socket.display(),
+        platform = ?args.platform,
+        runtime = %match args.platform { crate::platform::Backend::Kubernetes => &args.runtime_socket, crate::platform::Backend::Podman => &args.podman_socket }.display(),
         "watching this node's pods"
     );
     let mut watched: HashMap<String, JoinHandle<()>> = HashMap::new();
@@ -1394,11 +1434,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    use anyhow::anyhow;
+    use anyhow::{Result, anyhow};
     use clap::Parser;
     use tracing_subscriber::fmt::MakeWriter;
 
-    use crate::cri::Sandbox;
     use crate::cuda::Gpu;
     use crate::cuinterpose;
     use crate::metrics::Metrics;
@@ -1409,6 +1448,7 @@ mod tests {
     use crate::node::process::{HostPid, PodPid};
     use crate::node::step::{self, Step};
     use crate::node::{Args, Image, Labels, Node, Plan, Recaptured, hold_against};
+    use crate::platform::Sandbox;
     use crate::store::{Class, Classes, RevisionKey, RevisionStore};
     use crate::vllm::{Endpoint, Transport};
 
@@ -2025,7 +2065,11 @@ mod tests {
         Node {
             budgets: Arc::new(crate::store::Budgets::default()),
             operations: tokio::sync::Semaphore::new(2),
-            api: None,
+            platform: Arc::new(crate::platform::kubernetes::Kubernetes::new(
+                None,
+                PathBuf::new(),
+                PathBuf::new(),
+            )),
             classes: Classes::load(
                 Class {
                     dir: dir.to_path_buf(),
@@ -2059,6 +2103,118 @@ mod tests {
         let lock_b = node.revision_turn(&rev_b).unwrap();
         assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
         assert!(!Arc::ptr_eq(&lock_a1, &lock_b));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A deliberately non-Kubernetes authority proves that the orchestration
+    /// layer uses the platform's verified principal, not ServiceAccount syntax.
+    struct LocalAuthority {
+        allowed: bool,
+    }
+
+    #[tonic::async_trait]
+    impl crate::access::Authorizer for LocalAuthority {
+        async fn authenticate(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<crate::access::Subject, crate::access::AccessError> {
+            Err(crate::access::AccessError::Authentication(
+                "unused in this test",
+            ))
+        }
+        async fn require(
+            &self,
+            _: &crate::access::Subject,
+            _: crate::access::Permission,
+        ) -> Result<(), crate::access::AccessError> {
+            Err(crate::access::AccessError::Forbidden)
+        }
+        async fn may_read(
+            &self,
+            subject: &crate::access::Subject,
+            revision: &RevisionKey,
+        ) -> Result<crate::access::Verdict, crate::access::AccessError> {
+            assert_eq!(subject.user, "unix:1001");
+            assert_eq!(revision.to_string(), "serving/real-workload/abc");
+            Ok(if self.allowed {
+                crate::access::Verdict::Allowed
+            } else {
+                crate::access::Verdict::Denied("local policy".into())
+            })
+        }
+    }
+
+    #[tonic::async_trait]
+    impl crate::platform::Platform for LocalAuthority {
+        async fn runtime(&self) -> Result<Box<dyn crate::platform::ContainerRuntime>> {
+            anyhow::bail!("unused")
+        }
+        async fn identity(&self, sandbox: &Sandbox) -> Result<crate::platform::WorkloadIdentity> {
+            Ok(crate::platform::WorkloadIdentity {
+                namespace: sandbox.namespace.clone(),
+                name: sandbox.name.clone(),
+                uid: sandbox.uid.clone(),
+                service_account: "local-worker".into(),
+                subject: crate::access::Subject {
+                    user: "unix:1001".into(),
+                    uid: Some("1001".into()),
+                    groups: vec![],
+                    extra: None,
+                },
+                owner: Some(crate::store::Owner {
+                    api_version: "local/v1".into(),
+                    kind: "Unit".into(),
+                    name: "real-workload".into(),
+                    uid: "unit-id".into(),
+                }),
+            })
+        }
+        async fn fingerprint(
+            &self,
+            _: &Sandbox,
+            _: &str,
+            _: i32,
+        ) -> Result<crate::node::fingerprint::Fingerprint> {
+            anyhow::bail!("unused")
+        }
+        async fn gpus(&self, _: &Sandbox, _: &str) -> Result<Vec<crate::cuda::GpuUuid>> {
+            anyhow::bail!("unused")
+        }
+        #[cfg(feature = "nixl")]
+        async fn node_labels(&self, _: &str) -> Result<std::collections::BTreeMap<String, String>> {
+            anyhow::bail!("unused")
+        }
+        fn authorizer(&self) -> Result<Arc<dyn crate::access::Authorizer>> {
+            Ok(Arc::new(Self {
+                allowed: self.allowed,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_authorization_accepts_a_platform_principal_and_preserves_denial() {
+        let sandbox = sandbox(&[
+            ("snapshot.llm-d.ai/workload", "spoofed-label"),
+            ("pod-template-hash", "abc"),
+        ]);
+        let dir = std::env::temp_dir().join(format!(
+            "snapshotd-local-authority-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut node = node(&dir, environment());
+        for allowed in [true, false] {
+            node.platform = Arc::new(LocalAuthority { allowed });
+            let result = super::authorize(&node, &sandbox).await;
+            if allowed {
+                let (revision, identity) = result.unwrap();
+                assert_eq!(revision.to_string(), "serving/real-workload/abc");
+                assert_eq!(identity.service_account, "local-worker");
+                assert_eq!(identity.owner.unwrap().uid, "unit-id");
+            } else {
+                assert!(result.unwrap_err().to_string().contains("unix:1001"));
+            }
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2125,7 +2281,11 @@ mod tests {
                     Ok(Response::new(Full::new(Bytes::from(response.to_string()))))
                 },
             );
-            node.api = Some(kube::Client::new(service, "serving"));
+            node.platform = Arc::new(crate::platform::kubernetes::Kubernetes::new(
+                Some(kube::Client::new(service, "serving")),
+                PathBuf::new(),
+                PathBuf::new(),
+            ));
             let result = super::authorize(&node, &sandbox).await;
             if allowed && !unavailable && !replaced {
                 let (revision, attestation) = result.unwrap();

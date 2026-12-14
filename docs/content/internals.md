@@ -6,6 +6,45 @@ weight = 50
 mermaid = true
 +++
 
+## Host integration
+
+The checkpoint engine consumes three interfaces in `daemon/src/platform/mod.rs`
+and `daemon/src/access.rs`:
+
+| Interface | Responsibility |
+| --- | --- |
+| `ContainerRuntime` | Discover opted-in workloads, resolve their addresses, and read running container IDs and host PIDs. Each watcher gets its own connection. |
+| `Platform` | Open runtime connections, verify workload identity and immutable fingerprints, resolve allocated GPUs and topology labels, and supply an authorizer. |
+| `Authorizer` | Authenticate audience-bound credentials and decide scoped checkpoint, transfer, and time-slice permissions. |
+
+The node loop, peer server, and time-slice API receive these interfaces. Kubernetes
+API objects, CRI RPCs, kubelet PodResources, controller traversal, TokenReview, and
+SubjectAccessReview are implemented in `daemon/src/platform/kubernetes/`. The
+startup composition selects Kubernetes by default or the standalone adapter in
+`daemon/src/platform/podman/` with `--platform podman`. Existing Kubernetes CLI
+options and checkpoint manifest fields remain compatible.
+
+Discovery labels are hints, not authority. An adapter must verify the workload's
+stable identity and principal independently, bind its fingerprint to the running
+container and immutable inputs, and return only its allocated GPUs. Missing
+authority or unverifiable inputs fail closed. The engine uses the principal
+returned by the adapter rather than constructing a Kubernetes ServiceAccount.
+The existing `namespace` and `service_account` manifest fields retain their wire
+names; a future standalone adapter needs explicit isolation scopes and principal
+identifiers. The Podman adapter requires a `podman-` scope prefix and records a
+distinct `LocalWorkload` owner type plus an administrator-chosen authority ID.
+
+Kubernetes is not required by the Linux checkpoint sequence itself. Standalone
+Podman supplies runtime discovery, local policy, immutable configuration/model
+identity, and GPU allocation checks. RHEL 10 Quadlet examples and a UBI 10 CPU
+workload live in `daemon/deploy/podman/`. Rootless operation is refused. Hardware
+validation on the target RHEL host remains separate from the CPU/UBI userspace tests.
+
+The daemon keeps state: checkpoint files, attestations, and recovery records in
+its store, plus process leases and live time-slice operation bookkeeping. A standalone
+service must preserve the store's locking/recovery rules and account for paused
+GPU processes across daemon restarts.
+
 ## Checkpoint order
 
 {% mermaid() %}

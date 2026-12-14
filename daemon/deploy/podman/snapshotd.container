@@ -1,0 +1,26 @@
+[Unit]
+Description=Standalone snapshotd on rootful Podman
+Requires=podman.socket
+After=podman.socket
+
+[Container]
+Image=localhost/snapshotd-podman:dev
+ContainerName=snapshotd
+Entrypoint=snapshotd
+Exec=node --platform podman --podman-policy /etc/snapshotd/policy.json --store-key-file /etc/snapshotd/store.key --store-dir /var/lib/snapshotd --tools-dir /opt/tools --metrics-listen 127.0.0.1:9090
+Network=host
+PodmanArgs=--privileged --pid=host
+SecurityLabelDisable=true
+Volume=/run/podman/podman.sock:/run/podman/podman.sock:ro
+# Mount the directory: a file bind mount would hide atomic policy replacement.
+Volume=/etc/snapshotd:/etc/snapshotd:ro
+Volume=/var/lib/snapshotd:/var/lib/snapshotd
+
+[Service]
+ExecStartPre=/usr/bin/mkdir -p /var/lib/snapshotd
+Restart=on-failure
+TimeoutStartSec=300
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

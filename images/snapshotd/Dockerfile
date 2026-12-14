@@ -112,6 +112,25 @@ RUN set -eux; \
     snapshotd-shim --help > /dev/null; \
     stand-in --help > /dev/null
 
+# Standalone CPU service. Bundle CRIU's non-glibc dependencies because the
+# injected tool executes inside the workload's userspace, including UBI/RHEL 10.
+FROM e2e AS podman
+RUN dnf install -y --setopt=install_weak_deps=False binutils && dnf clean all \
+    && set -eu; \
+    for library in $(ldd /opt/tools/criu | awk '$3 ~ /^\// { print $3 }'); do \
+        case "$(basename "$library")" in libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*) continue ;; esac; \
+        cp -L "$library" /opt/tools/lib/; \
+    done; \
+    readelf -V /opt/tools/criu /opt/tools/lib/* /usr/local/bin/stand-in \
+        | grep -oE 'GLIBC_[0-9.]+' | sort -Vu > /tmp/criu-glibc-needs; \
+    test "$(printf '%s\n' "$(tail -1 /tmp/criu-glibc-needs)" GLIBC_2.39 | sort -V | tail -1)" = GLIBC_2.39
+
+FROM registry.access.redhat.com/ubi10/ubi-minimal:latest AS podman-test-workload
+RUN microdnf install -y openssl-libs libgcc libstdc++ && microdnf clean all
+COPY --from=plain /src/daemon/target/release/snapshotd-shim /usr/local/bin/
+COPY --from=plain /src/daemon/target/release/examples/stand_in /usr/local/bin/stand-in
+RUN stand-in --help >/dev/null && snapshotd-shim --help >/dev/null
+
 FROM ${UBI_IMAGE} AS runtime
 RUN ARCH=$(uname -m) && dnf install -y --setopt=install_weak_deps=False \
         --repofrompath="alma-baseos,https://repo.almalinux.org/almalinux/10/BaseOS/${ARCH}/os/" \

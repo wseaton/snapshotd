@@ -57,7 +57,7 @@ pub async fn gpus(
 
 #[cfg(test)]
 mod tests {
-    use crate::podresources::{gpus_of, pb};
+    use super::{gpus_of, pb};
 
     fn devices(resource: &str, ids: &[&str]) -> pb::ContainerDevices {
         pb::ContainerDevices {

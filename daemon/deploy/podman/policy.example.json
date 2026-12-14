@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "authority": "replace-with-stable-host-or-cluster-id",
+  "namespace": "podman-serving",
+  "workloads": [
+    {
+      "name": "stand-in",
+      "revision": "v1",
+      "principal": "model-worker",
+      "containers": ["snapshotd-model-a", "snapshotd-model-b"],
+      "image": "sha256:REPLACE_WITH_PODMAN_IMAGE_ID",
+      "model_digest": "none",
+      "gpus": [],
+      "read_checkpoint": true
+    }
+  ],
+  "clients": [],
+  "node_labels": {}
+}

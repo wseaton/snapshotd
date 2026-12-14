@@ -3,7 +3,6 @@
 //! `node` is the daemon. The other subcommands are its building blocks,
 //! usable on their own from a privileged container.
 mod access;
-mod cri;
 mod cuda;
 mod cuinterpose;
 mod encrypt;
@@ -17,7 +16,7 @@ mod metrics;
 mod node;
 #[cfg(feature = "nixl")]
 mod peer;
-mod podresources;
+mod platform;
 mod store;
 mod timeslice;
 #[cfg(any(test, feature = "nixl"))]

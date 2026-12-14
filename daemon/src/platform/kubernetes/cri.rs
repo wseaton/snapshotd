@@ -17,21 +17,7 @@ use pb::runtime_service_client::RuntimeServiceClient;
 
 const CONTAINER_NAME: &str = "io.kubernetes.container.name";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Sandbox {
-    pub id: String,
-    pub uid: String,
-    pub namespace: String,
-    pub name: String,
-    pub labels: HashMap<String, String>,
-    pub annotations: HashMap<String, String>,
-}
-
-pub struct ContainerIdentity {
-    pub id: String,
-    pub pid: i32,
-    pub image: String,
-}
+use crate::platform::{ContainerIdentity, ContainerRuntime, Sandbox};
 
 pub struct Runtime {
     client: RuntimeServiceClient<Channel>,
@@ -61,9 +47,45 @@ impl Runtime {
             client: RuntimeServiceClient::new(uds::channel(socket).await?),
         })
     }
+}
 
+impl Runtime {
+    async fn running(&mut self, sandbox: &Sandbox) -> Result<Vec<pb::Container>> {
+        Ok(self
+            .client
+            .list_containers(pb::ListContainersRequest {
+                filter: Some(pb::ContainerFilter {
+                    pod_sandbox_id: sandbox.id.clone(),
+                    state: Some(pb::ContainerStateValue {
+                        state: pb::ContainerState::ContainerRunning.into(),
+                    }),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .context("ListContainers")?
+            .into_inner()
+            .containers)
+    }
+
+    async fn init(&mut self, container: pb::Container) -> Result<i32> {
+        let status = self
+            .client
+            .container_status(pb::ContainerStatusRequest {
+                container_id: container.id,
+                verbose: true,
+            })
+            .await
+            .context("ContainerStatus")?
+            .into_inner();
+        container_pid(&status.info)
+    }
+}
+
+#[tonic::async_trait]
+impl ContainerRuntime for Runtime {
     /// Ready pod sandboxes carrying `label`, whatever its value.
-    pub async fn sandboxes(&mut self, label: &str) -> Result<Vec<Sandbox>> {
+    async fn sandboxes(&mut self, label: &str) -> Result<Vec<Sandbox>> {
         let response = self
             .client
             .list_pod_sandbox(pb::ListPodSandboxRequest {
@@ -95,7 +117,7 @@ impl Runtime {
             .collect())
     }
 
-    pub async fn address(&mut self, sandbox: &Sandbox) -> Result<IpAddr> {
+    async fn address(&mut self, sandbox: &Sandbox) -> Result<IpAddr> {
         let response = self
             .client
             .pod_sandbox_status(pb::PodSandboxStatusRequest {
@@ -114,40 +136,9 @@ impl Runtime {
             .with_context(|| format!("pod address {ip:?} of {}", sandbox.name))
     }
 
-    async fn running(&mut self, sandbox: &Sandbox) -> Result<Vec<pb::Container>> {
-        Ok(self
-            .client
-            .list_containers(pb::ListContainersRequest {
-                filter: Some(pb::ContainerFilter {
-                    pod_sandbox_id: sandbox.id.clone(),
-                    state: Some(pb::ContainerStateValue {
-                        state: pb::ContainerState::ContainerRunning.into(),
-                    }),
-                    ..Default::default()
-                }),
-            })
-            .await
-            .context("ListContainers")?
-            .into_inner()
-            .containers)
-    }
-
-    async fn init(&mut self, container: pb::Container) -> Result<i32> {
-        let status = self
-            .client
-            .container_status(pb::ContainerStatusRequest {
-                container_id: container.id,
-                verbose: true,
-            })
-            .await
-            .context("ContainerStatus")?
-            .into_inner();
-        container_pid(&status.info)
-    }
-
     /// The host PID of the running container called `container` in
     /// `sandbox`, once it has one.
-    pub async fn pid(&mut self, sandbox: &Sandbox, container: &str) -> Result<Option<i32>> {
+    async fn pid(&mut self, sandbox: &Sandbox, container: &str) -> Result<Option<i32>> {
         let found = self.running(sandbox).await?.into_iter().find(|c| {
             c.labels
                 .get(CONTAINER_NAME)
@@ -159,7 +150,7 @@ impl Runtime {
         }
     }
 
-    pub async fn identity(
+    async fn identity(
         &mut self,
         sandbox: &Sandbox,
         name: &str,
@@ -196,7 +187,7 @@ impl Runtime {
         }))
     }
 
-    pub async fn pids(&mut self, sandbox: &Sandbox) -> Result<Vec<i32>> {
+    async fn pids(&mut self, sandbox: &Sandbox) -> Result<Vec<i32>> {
         let mut pids = Vec::new();
         for container in self.running(sandbox).await? {
             pids.push(self.init(container).await?);
@@ -209,7 +200,7 @@ impl Runtime {
 mod tests {
     use std::collections::HashMap;
 
-    use crate::cri::container_pid;
+    use super::container_pid;
 
     fn info(json: &str) -> HashMap<String, String> {
         HashMap::from([("info".to_string(), json.to_string())])
