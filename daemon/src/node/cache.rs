@@ -5,7 +5,7 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use super::process::HostPid;
@@ -36,6 +36,7 @@ pub async fn capture(source: &Path, archive: &Path, budget: u64) -> Result<()> {
         child.wait().await?.success(),
         "archive compilation cache failed"
     );
+    output.flush().await?;
     Ok(())
 }
 
