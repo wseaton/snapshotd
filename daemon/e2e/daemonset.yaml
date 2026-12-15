@@ -10,7 +10,10 @@ spec:
       initContainers:
         - name: tools
           imagePullPolicy: Never
-          command: [cp, -a, /opt/tools/., /tools/]
+          command: [sh, -ec, "cp -a /opt/tools/. /tools/; chmod 700 /restore-scratch"]
+          volumeMounts:
+            - name: restore-scratch
+              mountPath: /restore-scratch
       containers:
         - name: snapshotd
           imagePullPolicy: Never
