@@ -41,6 +41,7 @@ pub async fn capture(source: &Path, archive: &Path, budget: u64) -> Result<()> {
 }
 
 fn regular_tree(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -48,8 +49,10 @@ fn regular_tree(directory: &Path) -> Result<()> {
             regular_tree(&entry.path())?;
         } else {
             ensure!(
-                kind.is_file() || kind.is_symlink(),
-                "cache contains a device, socket or FIFO"
+                // vLLM puts multiprocessing sockets under TMPDIR. GNU tar
+                // skips socket inodes; CRIU recreates their live endpoints.
+                kind.is_file() || kind.is_symlink() || kind.is_socket(),
+                "cache contains a device or FIFO"
             );
         }
     }
@@ -192,6 +195,7 @@ mod tests {
         fs::write(source.join("kernel.so"), b"compiled kernel").unwrap();
         fs::set_permissions(source.join("kernel.so"), fs::Permissions::from_mode(0o750)).unwrap();
         symlink("kernel.so", source.join("current.so")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(source.join("worker.sock")).unwrap();
         let before = fs::metadata(source.join("kernel.so")).unwrap();
         let archive = root.join("cache.tar");
         capture(&source, &archive, 1 << 20).await.unwrap();
@@ -222,6 +226,7 @@ mod tests {
             Path::new("kernel.so")
         );
         assert!(destination.join("empty").is_dir());
+        assert!(!destination.join("worker.sock").exists());
         assert!(
             capture(&source, &root.join("too-small.tar"), 8)
                 .await
