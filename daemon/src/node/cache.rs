@@ -1,11 +1,9 @@
 //! Explicitly preserved, pod-private compilation cache.
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use super::process::HostPid;
@@ -14,33 +12,15 @@ use super::process::HostPid;
 /// directories through encryption and peer transfer (which transport files).
 pub async fn capture(source: &Path, archive: &Path, budget: u64) -> Result<()> {
     regular_tree(source)?;
-    let mut child = Command::new("tar")
+    let mut command = Command::new("tar");
+    command
         .args(["--create", "--format=posix", "--file=-", "--directory"])
         .arg(source)
-        .arg(".")
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut input = child
-        .stdout
-        .take()
-        .context("tar stdout")?
-        .take(budget.saturating_add(1));
-    let mut output = tokio::fs::File::create(archive).await?;
-    let copied = tokio::io::copy(&mut input, &mut output).await?;
-    if copied > budget {
-        child.kill().await?;
-        anyhow::bail!("compilation cache archive exceeded checkpoint byte budget {budget}");
-    }
-    ensure!(
-        child.wait().await?.success(),
-        "archive compilation cache failed"
-    );
-    output.flush().await?;
-    Ok(())
+        .arg(".");
+    super::archive::capture(command, archive, budget).await
 }
 
-fn regular_tree(directory: &Path) -> Result<()> {
+pub(super) fn regular_tree(directory: &Path) -> Result<()> {
     use std::os::unix::fs::FileTypeExt;
     for entry in fs::read_dir(directory)? {
         let entry = entry?;

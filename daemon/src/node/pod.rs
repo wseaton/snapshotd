@@ -16,12 +16,12 @@ use crate::metrics::Metrics;
 use crate::node::environment::Environment;
 use crate::node::layout::{CUINTERPOSE, IMAGE, TOOLS, WORK};
 use crate::node::manifest::{ImageId, Manifest};
-use crate::node::process::{self, HostPid, PodPid, blocking, copy_tree, copy_tree_bounded};
+use crate::node::process::{self, HostPid, PodPid, blocking};
 use crate::node::report::{self, gib, plain, seconds};
 use crate::node::scratch::{self, PlainDirectory};
 use crate::node::shim::ShimClient;
 use crate::node::step::{self, Step};
-use crate::node::{cache, criu};
+use crate::node::{cache, criu, runtime_files};
 use crate::store::{Attestation, Class, RESTORE_LOG_TAIL, RevisionKey, directory_bytes};
 use crate::vllm::{Control, Endpoint, PauseMode};
 use snapshotd_shim::SERVER_LOG;
@@ -278,7 +278,8 @@ impl Pod {
             let class_owned = class.clone();
             let rev_owned = revision.clone();
             let budget = blocking(move || class_owned.available_budget(&rev_owned)).await?;
-            copy_tree_bounded(&self.init.root("/dev/shm"), &image.join("shm"), budget).await?;
+            runtime_files::capture(&self.init.root("/"), &image.join("runtime.tar"), budget)
+                .await?;
             if let Some(path) = self.cache_dir() {
                 let source = cache::directory(self.init, path)?;
                 let class_owned = class.clone();
@@ -286,8 +287,6 @@ impl Pod {
                 let budget = blocking(move || class_owned.available_budget(&rev_owned)).await?;
                 cache::capture(&source, &image.join("cache.tar"), budget).await?;
             }
-            fs::copy(self.init.root(SERVER_LOG), image.join("server.log"))
-                .context("copy the server's log")?;
             fs::copy(&log, image.join("dump.log")).context("copy CRIU's log")?;
             Ok(())
         })
@@ -393,12 +392,7 @@ impl Pod {
                 cache::clear(&destination)?;
                 cache::restore(&source, &destination).await?;
             }
-            let shm = active_image.join("shm");
-            if shm.is_dir() {
-                copy_tree(&shm, &self.init.root("/dev/shm")).await?;
-            }
-            fs::copy(active_image.join("server.log"), self.init.root(SERVER_LOG))
-                .context("put the server's log back")?;
+            runtime_files::restore(&active_image.join("runtime.tar"), &self.init.root("/")).await?;
             Ok(())
         })
         .await?;

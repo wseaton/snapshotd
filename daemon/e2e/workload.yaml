@@ -19,15 +19,30 @@ spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 2
+      initContainers:
+        - name: writable-runtime
+          image: ghcr.io/wseaton/snapshotd/snapshotd
+          imagePullPolicy: Never
+          command: [sh, -ec, "chmod 1777 /run/snapshotd /var/cache/vllm"]
+          volumeMounts:
+            - name: runtime
+              mountPath: /run/snapshotd
+            - name: jit-cache
+              mountPath: /var/cache/vllm
       containers:
         - name: main
           image: ghcr.io/wseaton/snapshotd/snapshotd
           imagePullPolicy: Never
           command: [snapshotd-shim, --, stand-in, serve]
+          securityContext:
+            runAsUser: 2000
+            runAsGroup: 2000
           env:
             - name: SNAPSHOTD_E2E_CACHE_FILE
               value: /var/cache/vllm/kernel.bin
           volumeMounts:
+            - name: runtime
+              mountPath: /run/snapshotd
             - name: jit-cache
               mountPath: /var/cache/vllm
           ports:
@@ -42,5 +57,7 @@ spec:
               port: ready
             periodSeconds: 1
       volumes:
+        - name: runtime
+          emptyDir: {}
         - name: jit-cache
           emptyDir: {}

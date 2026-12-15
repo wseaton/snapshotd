@@ -234,13 +234,14 @@ impl WorkerDecryptor {
 }
 
 /// Whether a checkpoint-relative path holds sensitive process data that is
-/// encrypted at rest (`img/*`, `shm/*`, `cache.tar`, and `server.log`). Metadata files such
+/// encrypted at rest (`img/*`, `runtime.tar`, `cache.tar`, and legacy shared-memory/log files). Metadata files such
 /// as `manifest.json`, `img/cuinterpose-manifest.json`, and `dump.log` stay plaintext.
 pub fn is_sealed_path(rel: &str) -> bool {
     rel == "server.log"
         || (rel.starts_with("img/") && rel != "img/cuinterpose-manifest.json")
         || rel.starts_with("shm/")
         || rel == "cache.tar"
+        || rel == "runtime.tar"
 }
 
 fn seal_workers() -> usize {
@@ -680,7 +681,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) -> R
     Ok(())
 }
 
-/// Encrypt all sensitive files (`img/*`, `shm/*`, `server.log`) in `dir` in place.
+/// Encrypt all sensitive files selected by `is_sealed_path` in `dir` in place.
 /// Small files (<= 1 frame) are encrypted in parallel across files; multi-frame
 /// files (such as CRIU `pages-*.img`) are encrypted in parallel across 4 MiB frames.
 pub fn seal_dir(dir: &Path, key: &StoreKey) -> Result<()> {

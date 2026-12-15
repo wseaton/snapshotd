@@ -113,7 +113,9 @@ fn configuration(spec: &PodSpec, container: &str) -> Result<Value> {
     object.remove("nodeName");
     object.remove("containers");
     object.remove("volumes");
-    Ok(json!({"container": config, "volumes": volumes, "pod": pod}))
+    // Runtime archives retain UID/GID and sticky-directory modes. Older
+    // file-only checkpoints must not be reused by this storage layout.
+    Ok(json!({"container": config, "volumes": volumes, "pod": pod, "runtimeArchive": 1}))
 }
 
 /// Collect references, refusing dynamic projections that cannot be made immutable.

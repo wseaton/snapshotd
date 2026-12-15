@@ -14,6 +14,7 @@
 //!   K pods in a row ─► condemn: remove the image, keep the evidence
 //!                      ─► the next pod pulls another image or captures one
 //! ```
+mod archive;
 mod cache;
 mod criu;
 pub mod environment;
@@ -24,6 +25,7 @@ pub mod manifest;
 mod pod;
 mod process;
 mod report;
+mod runtime_files;
 mod scratch;
 mod shim;
 pub mod step;

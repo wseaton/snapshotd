@@ -67,6 +67,8 @@ k -n snapshotd exec ds/snapshotd -c snapshotd -- sh -c \
   'test -z "$(find /restore-scratch -mindepth 1 -maxdepth 1 -print -quit)"' \
   || fail "encrypted restore left plaintext in the daemon scratch directory"
 for pod in $(k get pods -l app=stand-in -o name); do
+  k exec "$pod" -- sh -ec 'test "$(id -u)" = 2000; test "$(stat -c %a /dev/shm)" = 1777; test "$(stat -c %u /run/snapshotd/server.log)" = 2000; printf restored >> /run/snapshotd/server.log; touch /dev/shm/after-restore; rm /dev/shm/after-restore' \
+    || fail "non-root runtime ownership or shared-memory mode was not restored"
   cached=$(k exec "$pod" -- cat /var/cache/vllm/kernel.bin)
   [ "$cached" = "${first%% *}" ] || fail "compilation cache in $pod was not restored"
   own=$(label "$pod" 1) restored=$(label "$pod" "$(server "$pod")")

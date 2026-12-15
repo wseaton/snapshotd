@@ -461,3 +461,14 @@ restores. GNU tar is included in daemon images.
 
 Keep `/dev/shm` for actual shared memory, including CPU KV tiers. Compilation
 caches do not need tmpfs or a persistent volume for checkpoint-based reuse.
+
+### Non-root runtime files
+
+Shared-memory files and the server log are saved in an encrypted `runtime.tar`
+archive. This retains file ownership, permissions, timestamps, links and the
+sticky mode of `/dev/shm` through encryption and peer transfer. Restoring the log
+replaces its inode before CRIU reopens descriptors; it does not use `O_CREAT` on
+another UID's existing file in a sticky directory. The runtime archive format is
+part of the workload fingerprint, so older file-only checkpoints are recaptured.
+The CPU E2E workload runs as UID/GID 2000 and checks both source and replacement
+restore, writable shared memory, and log ownership.
