@@ -445,6 +445,7 @@ mod tests {
                 pid: 42,
                 image: image.into(),
             },
+            None,
         )
         .await
     }
