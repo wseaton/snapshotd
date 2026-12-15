@@ -67,6 +67,8 @@ k -n snapshotd exec ds/snapshotd -c snapshotd -- sh -c \
   'test -z "$(find /restore-scratch -mindepth 1 -maxdepth 1 -print -quit)"' \
   || fail "encrypted restore left plaintext in the daemon scratch directory"
 for pod in $(k get pods -l app=stand-in -o name); do
+  cached=$(k exec "$pod" -- cat /var/cache/vllm/kernel.bin)
+  [ "$cached" = "${first%% *}" ] || fail "compilation cache in $pod was not restored"
   own=$(label "$pod" 1) restored=$(label "$pod" "$(server "$pod")")
   [ "$restored" = "$own" ] || fail "the restored server in $pod is labelled '$restored', its pod '$own'"
 done

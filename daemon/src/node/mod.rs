@@ -14,6 +14,7 @@
 //!   K pods in a row ─► condemn: remove the image, keep the evidence
 //!                      ─► the next pod pulls another image or captures one
 //! ```
+mod cache;
 mod criu;
 pub mod environment;
 pub mod fingerprint;
@@ -842,7 +843,15 @@ async fn bring_up(
             .as_ref()
             .context("Kubernetes API client required")?;
         let mut runtime = Runtime::connect(&args.runtime_socket).await?;
-        fingerprint::of(client, &mut runtime, sandbox, &args.container, pod.init().0).await
+        fingerprint::of(
+            client,
+            &mut runtime,
+            sandbox,
+            &args.container,
+            pod.init().0,
+            pod.cache_dir(),
+        )
+        .await
     })
     .await
     .context("workload fingerprint resolution timed out")
@@ -1867,6 +1876,7 @@ mod tests {
             address: "10.0.2.165".parse().unwrap(),
             environment,
             encryption_key_id: None,
+            cache_dir: None,
         }
         .save(&store.image_dir())
         .unwrap();

@@ -23,6 +23,7 @@ spec:
             - --min-free-gib=1
             - --max-checkpoint-gib=1
             - --restore-scratch-dir=/restore-scratch
+            - --cache-dir=/var/cache/vllm
           env:
             - name: SNAPSHOTD_CLASSES_FILE
               value: /etc/snapshotd/classes/classes.json

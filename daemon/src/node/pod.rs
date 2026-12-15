@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use tokio::process::Command;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -13,7 +13,6 @@ use crate::cuda::{self, Driver, Gpu, GpuMap, GpuUuid};
 use crate::cuinterpose::{self, SharedMemory};
 use crate::encrypt::{self, StoreKey};
 use crate::metrics::Metrics;
-use crate::node::criu;
 use crate::node::environment::Environment;
 use crate::node::layout::{CUINTERPOSE, IMAGE, TOOLS, WORK};
 use crate::node::manifest::{ImageId, Manifest};
@@ -22,12 +21,16 @@ use crate::node::report::{self, gib, plain, seconds};
 use crate::node::scratch::{self, PlainDirectory};
 use crate::node::shim::ShimClient;
 use crate::node::step::{self, Step};
+use crate::node::{cache, criu};
 use crate::store::{Attestation, Class, RESTORE_LOG_TAIL, RevisionKey, directory_bytes};
 use crate::vllm::{Control, Endpoint, PauseMode};
 use snapshotd_shim::SERVER_LOG;
 
 #[derive(Clone, clap::Args)]
 pub struct Options {
+    /// Workload compilation-cache mount to preserve; must be a private emptyDir.
+    #[arg(long, env = "SNAPSHOTD_CACHE_DIR")]
+    cache_dir: Option<String>,
     /// Directory holding criu, its lib/ and its criu-plugins/.
     #[arg(long, env = "SNAPSHOTD_TOOLS_DIR")]
     pub tools_dir: PathBuf,
@@ -118,6 +121,10 @@ impl Pod {
             gpus,
             visible,
         })
+    }
+
+    pub fn cache_dir(&self) -> Option<&str> {
+        self.options.cache_dir.as_deref()
     }
 
     pub fn init(&self) -> HostPid {
@@ -272,6 +279,13 @@ impl Pod {
             let rev_owned = revision.clone();
             let budget = blocking(move || class_owned.available_budget(&rev_owned)).await?;
             copy_tree_bounded(&self.init.root("/dev/shm"), &image.join("shm"), budget).await?;
+            if let Some(path) = self.cache_dir() {
+                let source = cache::directory(self.init, path)?;
+                let class_owned = class.clone();
+                let rev_owned = revision.clone();
+                let budget = blocking(move || class_owned.available_budget(&rev_owned)).await?;
+                cache::capture(&source, &image.join("cache.tar"), budget).await?;
+            }
             fs::copy(self.init.root(SERVER_LOG), image.join("server.log"))
                 .context("copy the server's log")?;
             fs::copy(&log, image.join("dump.log")).context("copy CRIU's log")?;
@@ -286,6 +300,7 @@ impl Pod {
             address: self.address(),
             environment: Some(identity.environment.clone()),
             encryption_key_id: None,
+            cache_dir: self.options.cache_dir.clone(),
         }
         .save(image)?;
         info!(
@@ -314,6 +329,10 @@ impl Pod {
     ) -> Result<PodPid> {
         let started = Instant::now();
         let manifest = Manifest::load(image)?;
+        ensure!(
+            manifest.cache_dir.as_deref() == self.cache_dir(),
+            "checkpoint cache directory differs from daemon configuration"
+        );
         fs::create_dir_all(self.init.root(WORK)).context("create the work directory")?;
         let mut _plain_guard = None;
         let (active_image, criu_img_dir) = if manifest.encryption_key_id.is_some() {
@@ -349,11 +368,31 @@ impl Pod {
                 }),
             )
             .await?;
-            (plain_host, format!("{IMAGE}/img"))
+            let criu_path = if self.options.restore_scratch_dir.is_some() {
+                format!("{IMAGE}/img")
+            } else {
+                // This path is already in the workload's own mount namespace.
+                // open_tree cannot clone an overlay subtree through /proc/PID/root.
+                format!(
+                    "{WORK}/{}/img",
+                    plain_host
+                        .file_name()
+                        .context("scratch name")?
+                        .to_string_lossy()
+                )
+            };
+            (plain_host, criu_path)
         } else {
             (image.to_path_buf(), format!("{IMAGE}/img"))
         };
         step::run_observed(Step::CopySharedMemoryIn, metrics, async {
+            if let Some(path) = self.cache_dir() {
+                let destination = cache::directory(self.init, path)?;
+                let source = active_image.join("cache.tar");
+                ensure!(source.is_file(), "checkpoint compilation cache is missing");
+                cache::clear(&destination)?;
+                cache::restore(&source, &destination).await?;
+            }
             let shm = active_image.join("shm");
             if shm.is_dir() {
                 copy_tree(&shm, &self.init.root("/dev/shm")).await?;
@@ -391,7 +430,9 @@ impl Pod {
             "move the pod's PID counter",
         )
         .await?;
-        self.mount(&active_image, IMAGE).await?;
+        if manifest.encryption_key_id.is_none() || self.options.restore_scratch_dir.is_some() {
+            self.mount(&active_image, IMAGE).await?;
+        }
         step::run_observed(
             Step::CriuRestore,
             metrics,

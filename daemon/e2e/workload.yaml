@@ -24,6 +24,12 @@ spec:
           image: ghcr.io/wseaton/snapshotd/snapshotd
           imagePullPolicy: Never
           command: [snapshotd-shim, --, stand-in, serve]
+          env:
+            - name: SNAPSHOTD_E2E_CACHE_FILE
+              value: /var/cache/vllm/kernel.bin
+          volumeMounts:
+            - name: jit-cache
+              mountPath: /var/cache/vllm
           ports:
             - name: control
               containerPort: 50051
@@ -35,3 +41,6 @@ spec:
             tcpSocket:
               port: ready
             periodSeconds: 1
+      volumes:
+        - name: jit-cache
+          emptyDir: {}

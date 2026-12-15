@@ -441,3 +441,23 @@ carried as `patches/vllm/0002`. Examples:
   `VLLM_NIXL_SIDE_CHANNEL_HOST` must be the pod IP, not a name.
 
 All runs so far used `UCX_TLS=tcp,cuda_copy`, so they say nothing about disaggregation cost.
+
+### Disk-backed compilation caches
+
+Use a disk-backed `emptyDir` at `/var/cache/vllm` for vLLM, Triton, CUDA,
+FlashInfer and other compilation caches. Set the node daemon's
+`--cache-dir=/var/cache/vllm` (`SNAPSHOTD_CACHE_DIR`) to preserve that mount.
+The mount must be writable, use the entire emptyDir, have no aliases or nested
+mounts, and not be shared with a running sidecar. PVCs and host paths remain
+ineligible for writable cache preservation.
+
+After CRIU stops the source, snapshotd archives the cache within the checkpoint
+byte budget. Before CRIU restore, it replaces the destination cache from that
+archive, retaining file ownership, modes, timestamps, symlinks and empty
+directories. The archive is encrypted with the checkpoint and transferred with
+it to peers. The configured cache path participates in the immutable workload
+fingerprint; checkpoints made without it cannot silently satisfy cache-enabled
+restores. GNU tar is included in daemon images.
+
+Keep `/dev/shm` for actual shared memory, including CPU KV tiers. Compilation
+caches do not need tmpfs or a persistent volume for checkpoint-based reuse.

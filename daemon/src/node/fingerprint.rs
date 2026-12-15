@@ -165,6 +165,7 @@ pub async fn of(
     sandbox: &Sandbox,
     container: &str,
     pid: i32,
+    cache_dir: Option<&str>,
 ) -> Result<Fingerprint> {
     let running = runtime
         .identity(sandbox, container)
@@ -190,7 +191,7 @@ pub async fn of(
     if current.id != running.id || current.pid != pid {
         bail!("container restarted while waiting for API status");
     }
-    resolve(client, sandbox, container, pid, pod, current).await
+    resolve(client, sandbox, container, pid, pod, current, cache_dir).await
 }
 
 async fn await_container_status(
@@ -231,6 +232,7 @@ async fn resolve(
     pid: i32,
     pod: Pod,
     running: ContainerIdentity,
+    cache_dir: Option<&str>,
 ) -> Result<Fingerprint> {
     if pod.metadata.uid.as_deref() != Some(&sandbox.uid) {
         bail!("pod changed while resolving workload fingerprint");
@@ -264,7 +266,11 @@ async fn resolve(
         bail!("model-digest must be sha256:<64 lowercase hex digits> or none");
     }
     let spec = pod.spec.context("pod has no spec")?;
-    let config = configuration(&spec, container)?;
+    let mut config = configuration(&spec, container)?;
+    if let Some(path) = cache_dir {
+        super::cache::validate(&config, path)?;
+        config["preservedCache"] = json!({"format": 1, "path": path});
+    }
     for volume in config["volumes"]
         .as_array()
         .context("volume configuration")?

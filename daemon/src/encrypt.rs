@@ -234,12 +234,13 @@ impl WorkerDecryptor {
 }
 
 /// Whether a checkpoint-relative path holds sensitive process data that is
-/// encrypted at rest (`img/*`, `shm/*`, and `server.log`). Metadata files such
+/// encrypted at rest (`img/*`, `shm/*`, `cache.tar`, and `server.log`). Metadata files such
 /// as `manifest.json`, `img/cuinterpose-manifest.json`, and `dump.log` stay plaintext.
 pub fn is_sealed_path(rel: &str) -> bool {
     rel == "server.log"
         || (rel.starts_with("img/") && rel != "img/cuinterpose-manifest.json")
         || rel.starts_with("shm/")
+        || rel == "cache.tar"
 }
 
 fn seal_workers() -> usize {
@@ -982,6 +983,7 @@ mod tests {
         fs::write(src.join("img/pages-1.img"), &big).unwrap();
         fs::write(src.join("img/empty.img"), b"").unwrap();
         fs::write(src.join("shm/cache"), b"shared-mem-data").unwrap();
+        fs::write(src.join("cache.tar"), b"compiled-cache-archive").unwrap();
         fs::write(src.join("server.log"), b"vllm started\n").unwrap();
         fs::write(src.join("manifest.json"), b"{\"root\":1}").unwrap();
 
@@ -997,6 +999,11 @@ mod tests {
             b"{\"root\":1}"
         );
         assert_ne!(fs::read(src.join("server.log")).unwrap(), b"vllm started\n");
+
+        assert_ne!(
+            fs::read(src.join("cache.tar")).unwrap(),
+            b"compiled-cache-archive"
+        );
 
         // Random-access read across frame boundary.
         let sealed_file = fs::File::open(src.join("img/pages-1.img")).unwrap();
@@ -1021,6 +1028,10 @@ mod tests {
         // Full unseal matches original bytes.
         unseal_dir(&src, &dst, &key).unwrap();
         assert_eq!(fs::read(dst.join("img/pages-1.img")).unwrap(), big);
+        assert_eq!(
+            fs::read(dst.join("cache.tar")).unwrap(),
+            b"compiled-cache-archive"
+        );
         assert_eq!(fs::read(dst.join("img/empty.img")).unwrap(), b"");
         assert_eq!(fs::read(dst.join("shm/cache")).unwrap(), b"shared-mem-data");
         assert_eq!(fs::read(dst.join("server.log")).unwrap(), b"vllm started\n");
