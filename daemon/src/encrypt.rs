@@ -6,7 +6,7 @@
 use std::ffi::{c_int, c_void};
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -306,6 +306,21 @@ pub fn sealed_plaintext_len(file: &File) -> Result<u64> {
     read_seal_header(file)
 }
 
+fn sealing_file(src_path: &Path) -> Result<(PathBuf, File)> {
+    // CRIU can emit both cuinterpose.json and cuinterpose.img. Replacing
+    // their extensions gives parallel workers the same temporary path.
+    // Create an exclusive sibling so no checkpoint payload is overwritten,
+    // including a payload whose name happens to look like a temporary file.
+    let path = src_path.with_file_name(format!(".snapshotd-sealing-{}", uuid::Uuid::new_v4()));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("create encryption temporary file {}", path.display()))?;
+    Ok((path, file))
+}
+
 fn seal_small_file(
     src_path: &Path,
     rel: &str,
@@ -315,9 +330,7 @@ fn seal_small_file(
 ) -> Result<()> {
     let input = File::open(src_path)
         .with_context(|| format!("open {} for encryption", src_path.display()))?;
-    let tmp_path = src_path.with_extension("sealing");
-    let mut output =
-        File::create(&tmp_path).with_context(|| format!("create {}", tmp_path.display()))?;
+    let (tmp_path, mut output) = sealing_file(src_path)?;
     let res = (|| -> Result<()> {
         output.write_all(SEAL_MAGIC)?;
         output.write_all(&total_len.to_be_bytes())?;
@@ -337,13 +350,14 @@ fn seal_small_file(
     })();
     drop(input);
     drop(output);
-    if let Err(error) = res {
+    let res = res.and_then(|()| {
+        fs::rename(&tmp_path, src_path)
+            .with_context(|| format!("replace {} with encrypted file", src_path.display()))
+    });
+    if res.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(error);
     }
-    fs::rename(&tmp_path, src_path)
-        .with_context(|| format!("replace {} with encrypted file", src_path.display()))?;
-    Ok(())
+    res
 }
 
 fn seal_large_file(
@@ -357,9 +371,7 @@ fn seal_large_file(
         .with_context(|| format!("open {} for encryption", src_path.display()))?;
     let frames = total_len.div_ceil(FRAME_BYTES as u64);
     let expected_len = SEAL_HEADER_BYTES as u64 + frames * FRAME_OVERHEAD as u64 + total_len;
-    let tmp_path = src_path.with_extension("sealing");
-    let output =
-        File::create(&tmp_path).with_context(|| format!("create {}", tmp_path.display()))?;
+    let (tmp_path, output) = sealing_file(src_path)?;
 
     let res = (|| -> Result<()> {
         output.set_len(expected_len)?;
@@ -431,13 +443,14 @@ fn seal_large_file(
 
     drop(input);
     drop(output);
-    if let Err(error) = res {
+    let res = res.and_then(|()| {
+        fs::rename(&tmp_path, src_path)
+            .with_context(|| format!("replace {} with encrypted file", src_path.display()))
+    });
+    if res.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(error);
     }
-    fs::rename(&tmp_path, src_path)
-        .with_context(|| format!("replace {} with encrypted file", src_path.display()))?;
-    Ok(())
+    res
 }
 
 fn unseal_small_file(
@@ -1050,6 +1063,40 @@ mod tests {
         assert!(unseal_dir(&src, &root.join("trunc"), &key).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seal_round_trip_preserves_same_stem_and_temporary_looking_files() {
+        use crate::encrypt::{FRAME_BYTES, StoreKey, seal_dir, unseal_dir};
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!(
+            "snapshotd-seal-names-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("img")).unwrap();
+        let large = vec![0x5a; FRAME_BYTES + 123];
+        let files: Vec<(&str, &[u8])> = vec![
+            ("img/cuinterpose.json", b"shared CUDA metadata"),
+            ("img/cuinterpose.img", b"CRIU plugin state"),
+            ("img/cuinterpose.sealing", b"an actual checkpoint payload"),
+            ("img/large.img", &large),
+            ("img/large.sealing", &large),
+        ];
+        for (name, contents) in &files {
+            fs::write(src.join(name), contents).unwrap();
+        }
+
+        let key = StoreKey::ephemeral().unwrap();
+        seal_dir(&src, &key).unwrap();
+        unseal_dir(&src, &dst, &key).unwrap();
+        for (name, contents) in files {
+            assert_eq!(fs::read(dst.join(name)).unwrap(), contents, "{name}");
+        }
+        assert_eq!(fs::read_dir(src.join("img")).unwrap().count(), 5);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
