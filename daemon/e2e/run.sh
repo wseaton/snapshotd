@@ -63,6 +63,9 @@ for address in $(addresses); do
   [ "$got" = "$first" ] || fail "replica $address is not a restore of the first: $got"
 done
 [ "$(restores)" = 2 ] || fail "expected 2 restores from the node's checkpoint, saw $(restores)"
+k -n snapshotd exec ds/snapshotd -c snapshotd -- sh -c \
+  'test -z "$(find /restore-scratch -mindepth 1 -maxdepth 1 -print -quit)"' \
+  || fail "encrypted restore left plaintext in the daemon scratch directory"
 for pod in $(k get pods -l app=stand-in -o name); do
   own=$(label "$pod" 1) restored=$(label "$pod" "$(server "$pod")")
   [ "$restored" = "$own" ] || fail "the restored server in $pod is labelled '$restored', its pod '$own'"

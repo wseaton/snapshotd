@@ -309,6 +309,22 @@ Among equally near holders, one with a free lane goes first. What it does not do
 
 ## Store classes
 
+Encrypted restores need a temporary plaintext copy of the complete checkpoint.
+By default it lives on the workload's `/run/snapshotd/work` filesystem. For large
+models, set `--restore-scratch-dir=/restore-scratch` and mount a dedicated data-disk
+directory at that path in the daemon. Create the parent first, owned by the daemon
+and not writable by other users. Each restore gets a unique mode-0700 directory,
+injected read-only into the workload and removed after completion or failure.
+Cleanup waits for a running decrypt worker even if its async caller is cancelled.
+
+Set `--restore-scratch-min-free-gib` to retain filesystem headroom (default `0`).
+The preflight checks checkpoint size plus that headroom. Size scratch for concurrent
+restores as well as the encrypted store: scratch is outside store-class quotas,
+and a free-space preflight is not a concurrent reservation or filesystem quota.
+After an unclean daemon/node exit, private `plain-*` directories may remain; remove
+them only when no restore is active. Do not place large plaintext scratch copies
+on a small kubelet root disk or memory-backed volume.
+
 A pod names a class with the annotation `snapshot.llm-d.ai/class` (default `default`). It is part
 of the template, so part of the revision. A class the node lacks means cold boot, no checkpoint.
 

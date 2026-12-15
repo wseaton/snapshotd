@@ -23,6 +23,7 @@ pub mod manifest;
 mod pod;
 mod process;
 mod report;
+mod scratch;
 mod shim;
 pub mod step;
 

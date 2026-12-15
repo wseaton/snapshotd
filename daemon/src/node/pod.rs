@@ -19,6 +19,7 @@ use crate::node::layout::{CUINTERPOSE, IMAGE, TOOLS, WORK};
 use crate::node::manifest::{ImageId, Manifest};
 use crate::node::process::{self, HostPid, PodPid, blocking, copy_tree, copy_tree_bounded};
 use crate::node::report::{self, gib, plain, seconds};
+use crate::node::scratch::{self, PlainDirectory};
 use crate::node::shim::ShimClient;
 use crate::node::step::{self, Step};
 use crate::store::{Attestation, Class, RESTORE_LOG_TAIL, RevisionKey, directory_bytes};
@@ -30,6 +31,18 @@ pub struct Options {
     /// Directory holding criu, its lib/ and its criu-plugins/.
     #[arg(long, env = "SNAPSHOTD_TOOLS_DIR")]
     pub tools_dir: PathBuf,
+    /// Existing private host directory for decrypted restore images. When omitted,
+    /// use the workload's /run/snapshotd/work filesystem. Mounts into the workload
+    /// read-only; must be on a disk sized for a complete plaintext checkpoint.
+    #[arg(long, env = "SNAPSHOTD_RESTORE_SCRATCH_DIR")]
+    restore_scratch_dir: Option<PathBuf>,
+    /// Free GiB to retain on the decrypted restore scratch filesystem.
+    #[arg(
+        long,
+        env = "SNAPSHOTD_RESTORE_SCRATCH_MIN_FREE_GIB",
+        default_value_t = 0
+    )]
+    restore_scratch_min_free_gib: u64,
     /// Seconds vLLM may take to prepare for a checkpoint, or to come back
     /// from one.
     #[arg(long, env = "SNAPSHOTD_LIFECYCLE_TIMEOUT_S", default_value_t = 900)]
@@ -299,41 +312,44 @@ impl Pod {
         store_key: Option<&Arc<StoreKey>>,
         metrics: &Metrics,
     ) -> Result<PodPid> {
-        struct PlainDirGuard(Option<PathBuf>);
-        impl Drop for PlainDirGuard {
-            fn drop(&mut self) {
-                if let Some(dir) = self.0.take()
-                    && let Err(error) = fs::remove_dir_all(&dir)
-                {
-                    warn!(
-                        dir = %dir.display(),
-                        %error,
-                        "could not remove decrypted restore staging directory"
-                    );
-                }
-            }
-        }
-
         let started = Instant::now();
         let manifest = Manifest::load(image)?;
         fs::create_dir_all(self.init.root(WORK)).context("create the work directory")?;
-        let mut _plain_guard = PlainDirGuard(None);
+        let mut _plain_guard = None;
         let (active_image, criu_img_dir) = if manifest.encryption_key_id.is_some() {
             let key = Arc::clone(store_key.ok_or_else(|| {
                 anyhow!("checkpoint is encrypted but no store key is configured")
             })?);
-            let plain_host = self.init.root(&format!("{WORK}/plain"));
-            let _ = fs::remove_dir_all(&plain_host);
-            _plain_guard.0 = Some(plain_host.clone());
+            let parent = self
+                .options
+                .restore_scratch_dir
+                .clone()
+                .unwrap_or_else(|| self.init.root(WORK));
+            let guard = Arc::new(PlainDirectory::create(&parent)?);
+            let plain_host = guard.path().to_path_buf();
+            _plain_guard = Some(Arc::clone(&guard));
             let src = image.to_path_buf();
             let dst = plain_host.clone();
+            let reserve = self
+                .options
+                .restore_scratch_min_free_gib
+                .saturating_mul(1 << 30);
             step::run_observed(
                 Step::CriuRestore,
                 metrics,
-                blocking(move || encrypt::unseal_dir(&src, &dst, &key)),
+                blocking(move || {
+                    // Keep cleanup alive through a cancelled async caller: a blocking
+                    // decrypt worker must not recreate plaintext after guard removal.
+                    let _worker_guard = guard;
+                    let needed = scratch::image_bytes(&src)?
+                        .checked_add(reserve)
+                        .context("restore scratch size overflow")?;
+                    crate::store::ensure_room(&parent, needed)?;
+                    encrypt::unseal_dir(&src, &dst, &key)
+                }),
             )
             .await?;
-            (plain_host, format!("{WORK}/plain/img"))
+            (plain_host, format!("{IMAGE}/img"))
         } else {
             (image.to_path_buf(), format!("{IMAGE}/img"))
         };
@@ -375,9 +391,7 @@ impl Pod {
             "move the pod's PID counter",
         )
         .await?;
-        if manifest.encryption_key_id.is_none() {
-            self.mount(image, IMAGE).await?;
-        }
+        self.mount(&active_image, IMAGE).await?;
         step::run_observed(
             Step::CriuRestore,
             metrics,

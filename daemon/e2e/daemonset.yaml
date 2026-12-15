@@ -19,6 +19,7 @@ spec:
             - --tools-dir=/tools
             - --min-free-gib=1
             - --max-checkpoint-gib=1
+            - --restore-scratch-dir=/restore-scratch
           env:
             - name: SNAPSHOTD_CLASSES_FILE
               value: /etc/snapshotd/classes/classes.json
@@ -29,7 +30,11 @@ spec:
               mountPath: /etc/snapshotd/classes
             - name: scratch
               mountPath: /stores/scratch
+            - name: restore-scratch
+              mountPath: /restore-scratch
       volumes:
+        - name: restore-scratch
+          emptyDir: {}
         - name: classes
           configMap:
             name: snapshotd-classes
