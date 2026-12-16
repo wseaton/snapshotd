@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use k8s_openapi::api::core::v1::{Pod, PodSpec};
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ use crate::cri::{ContainerIdentity, Runtime, Sandbox};
 
 pub const MODEL_DIGEST: &str = "snapshot.llm-d.ai/model-digest";
 const FORMAT: u32 = 1;
+const RUNTIME_IDENTITY: &str = "snapshot.llm-d.ai/runtime-identity-volume";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fingerprint {
@@ -113,7 +114,100 @@ fn configuration(spec: &PodSpec, container: &str) -> Result<Value> {
     object.remove("nodeName");
     object.remove("containers");
     object.remove("volumes");
-    Ok(json!({"container": config, "volumes": volumes, "pod": pod}))
+    // Runtime archives retain UID/GID and sticky-directory modes. Older
+    // file-only checkpoints must not be reused by this storage layout.
+    Ok(json!({"container": config, "volumes": volumes, "pod": pod, "runtimeArchive": 1}))
+}
+
+/// An opt-in identity directory is rebound by kubelet, never restored as model data.
+/// Consumers must reopen these files after restore instead of caching their contents.
+fn runtime_identity(config: &Value, name: Option<&str>) -> Result<Option<usize>> {
+    let Some(name) = name else { return Ok(None) };
+    let volumes = config["volumes"]
+        .as_array()
+        .context("volume configuration")?;
+    let index = volumes
+        .iter()
+        .position(|volume| volume["name"] == name)
+        .context("runtime identity volume does not exist")?;
+    let volume = &volumes[index];
+    ensure!(
+        volume.as_object().is_some_and(|v| v.len() == 2),
+        "runtime identity must be a dedicated downwardAPI volume"
+    );
+    let projection = volume["downwardAPI"]
+        .as_object()
+        .context("runtime identity must be a downwardAPI volume")?;
+    ensure!(
+        projection
+            .keys()
+            .all(|key| ["defaultMode", "items"].contains(&key.as_str())),
+        "unsupported runtime identity projection"
+    );
+    let mode = projection
+        .get("defaultMode")
+        .and_then(Value::as_u64)
+        .unwrap_or(0o644);
+    ensure!(
+        [0o444, 0o644].contains(&mode),
+        "runtime identity files must be readable and not executable"
+    );
+    let items = volume["downwardAPI"]["items"]
+        .as_array()
+        .context("runtime identity items")?;
+    ensure!(
+        items.len() == 3,
+        "runtime identity requires name, namespace, and uid"
+    );
+    for (path, field) in [
+        ("name", "metadata.name"),
+        ("namespace", "metadata.namespace"),
+        ("uid", "metadata.uid"),
+    ] {
+        let item = items
+            .iter()
+            .find(|item| item["path"] == path)
+            .context("missing runtime identity field")?;
+        let mut expected = json!({"path": path, "fieldRef": {"fieldPath": field}});
+        if item["fieldRef"].get("apiVersion").is_some() {
+            expected["fieldRef"]["apiVersion"] = json!("v1");
+        }
+        ensure!(
+            *item == expected,
+            "runtime identity allows only pod name, namespace, and uid files"
+        );
+    }
+    let mounts: Vec<_> = config["container"]["volumeMounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|mount| mount["name"] == name)
+        .collect();
+    ensure!(
+        mounts.len() == 1,
+        "runtime identity must have one application mount"
+    );
+    let mount = mounts[0];
+    ensure!(
+        mount["readOnly"] == true
+            && mount["mountPath"] == "/run/snapshotd/podinfo"
+            && mount.get("subPath").is_none()
+            && mount.get("subPathExpr").is_none(),
+        "runtime identity requires a read-only directory mount at /run/snapshotd/podinfo, without subPath"
+    );
+    for kind in ["initContainers", "ephemeralContainers"] {
+        for container in config["pod"][kind].as_array().into_iter().flatten() {
+            ensure!(
+                !container["volumeMounts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|mount| mount["name"] == name),
+                "runtime identity is for application lifecycle hooks only"
+            );
+        }
+    }
+    Ok(Some(index))
 }
 
 /// Collect references, refusing dynamic projections that cannot be made immutable.
@@ -165,6 +259,7 @@ pub async fn of(
     sandbox: &Sandbox,
     container: &str,
     pid: i32,
+    cache_dir: Option<&str>,
 ) -> Result<Fingerprint> {
     let running = runtime
         .identity(sandbox, container)
@@ -190,7 +285,7 @@ pub async fn of(
     if current.id != running.id || current.pid != pid {
         bail!("container restarted while waiting for API status");
     }
-    resolve(client, sandbox, container, pid, pod, current).await
+    resolve(client, sandbox, container, pid, pod, current, cache_dir).await
 }
 
 async fn await_container_status(
@@ -231,6 +326,7 @@ async fn resolve(
     pid: i32,
     pod: Pod,
     running: ContainerIdentity,
+    cache_dir: Option<&str>,
 ) -> Result<Fingerprint> {
     if pod.metadata.uid.as_deref() != Some(&sandbox.uid) {
         bail!("pod changed while resolving workload fingerprint");
@@ -263,12 +359,27 @@ async fn resolve(
     if model != "none" && !digest(&model) {
         bail!("model-digest must be sha256:<64 lowercase hex digits> or none");
     }
+    let identity_volume = pod
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(RUNTIME_IDENTITY));
     let spec = pod.spec.context("pod has no spec")?;
-    let config = configuration(&spec, container)?;
-    for volume in config["volumes"]
+    let mut config = configuration(&spec, container)?;
+    if let Some(path) = cache_dir {
+        super::cache::validate(&config, path)?;
+        config["preservedCache"] = json!({"format": 1, "path": path});
+    }
+    let runtime_identity_index = runtime_identity(&config, identity_volume.map(String::as_str))?;
+    for (index, volume) in config["volumes"]
         .as_array()
         .context("volume configuration")?
+        .iter()
+        .enumerate()
     {
+        if Some(index) == runtime_identity_index {
+            continue;
+        }
         let object = volume.as_object().context("volume object")?;
         let external = object.keys().any(|key| {
             !["name", "emptyDir", "configMap", "secret", "projected"].contains(&key.as_str())
@@ -297,7 +408,15 @@ async fn resolve(
         }
     }
     let mut refs = BTreeSet::new();
-    references(&config, &mut refs)?;
+    let mut reference_config = config.clone();
+    if let Some(index) = runtime_identity_index {
+        reference_config["volumes"]
+            .as_array_mut()
+            .context("volume configuration")?
+            .remove(index);
+        config["runtimeIdentity"] = json!({"format": 1, "volume": identity_volume});
+    }
+    references(&reference_config, &mut refs)?;
     let mut inputs = BTreeMap::new();
     for (kind, name) in refs {
         let resource = ApiResource::from_gvk(&GroupVersionKind::gvk("", "v1", &kind));
@@ -439,6 +558,7 @@ mod tests {
                 pid: 42,
                 image: image.into(),
             },
+            None,
         )
         .await
     }
@@ -517,6 +637,88 @@ mod tests {
                 .contains("must be immutable")
         );
     }
+    fn identity_pod() -> Pod {
+        let mut value = serde_json::to_value(pod()).unwrap();
+        value["metadata"]["annotations"][RUNTIME_IDENTITY] = json!("identity");
+        value["spec"]["volumes"] = json!([{"name":"identity", "downwardAPI": {"defaultMode":420, "items":[
+            {"path":"name", "fieldRef":{"apiVersion":"v1", "fieldPath":"metadata.name"}},
+            {"path":"namespace", "fieldRef":{"apiVersion":"v1", "fieldPath":"metadata.namespace"}},
+            {"path":"uid", "fieldRef":{"apiVersion":"v1", "fieldPath":"metadata.uid"}}
+        ]}}]);
+        value["spec"]["containers"][0]["volumeMounts"] =
+            json!([{"name":"identity", "mountPath":"/run/snapshotd/podinfo", "readOnly":true}]);
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn runtime_identity_is_opt_in_and_other_dynamic_inputs_still_fail_closed() {
+        let image = format!("sha256:{}", "a".repeat(64));
+        let good = identity_pod();
+        assert!(
+            resolve_test(good.clone(), &image, true, "one")
+                .await
+                .unwrap()
+                .valid()
+        );
+        let mut missing = good.clone();
+        missing
+            .metadata
+            .annotations
+            .as_mut()
+            .unwrap()
+            .remove(RUNTIME_IDENTITY);
+        assert!(resolve_test(missing, &image, true, "one").await.is_err());
+        for (pointer, replacement) in [
+            (
+                "/spec/volumes/0/downwardAPI/items/0/fieldRef/fieldPath",
+                json!("metadata.labels"),
+            ),
+            ("/spec/volumes/0/downwardAPI/items/0/path", json!("../name")),
+            ("/spec/volumes/0/downwardAPI/defaultMode", json!(511)),
+            ("/spec/containers/0/volumeMounts/0/readOnly", json!(false)),
+            (
+                "/spec/containers/0/volumeMounts/0/mountPath",
+                json!("/model"),
+            ),
+        ] {
+            let mut value = serde_json::to_value(&good).unwrap();
+            *value.pointer_mut(pointer).unwrap() = replacement;
+            assert!(
+                resolve_test(serde_json::from_value(value).unwrap(), &image, true, "one")
+                    .await
+                    .is_err(),
+                "accepted {pointer}"
+            );
+        }
+        for extra in [
+            json!({"subPath":"name"}),
+            json!({"subPathExpr":"$(POD_NAME)"}),
+        ] {
+            let mut value = serde_json::to_value(&good).unwrap();
+            value["spec"]["containers"][0]["volumeMounts"][0]
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(
+                resolve_test(serde_json::from_value(value).unwrap(), &image, true, "one")
+                    .await
+                    .is_err()
+            );
+        }
+        let mut dynamic_env = good;
+        dynamic_env.spec.as_mut().unwrap().containers[0].env = Some(
+            serde_json::from_value(json!([
+                {"name":"POD_NAME", "valueFrom":{"fieldRef":{"fieldPath":"metadata.name"}}}
+            ]))
+            .unwrap(),
+        );
+        assert!(
+            resolve_test(dynamic_env, &image, true, "one")
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn external_models_require_a_digest_and_a_read_only_mount() {
         let image = format!("sha256:{}", "a".repeat(64));

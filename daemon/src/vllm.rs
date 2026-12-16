@@ -7,7 +7,7 @@ mod http;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use anyhow::{Error, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use clap::ValueEnum;
 use tokio::time::{Instant, sleep};
 
@@ -119,26 +119,37 @@ impl Control {
 
     /// Returns once it is safe to capture.
     pub async fn prepare(&mut self, mode: PauseMode, limit: Duration) -> Result<()> {
-        match self {
-            Self::Grpc(control) => control.prepare(mode).await?,
-            Self::Http(control) => control.prepare(mode).await?,
-        }
-        self.wait_for(Lifecycle::Prepared, limit).await
+        tokio::time::timeout(limit, async {
+            match self {
+                Self::Grpc(control) => control.prepare(mode).await?,
+                Self::Http(control) => control.prepare(mode, limit).await?,
+            }
+            self.wait_for(Lifecycle::Prepared, limit).await
+        })
+        .await
+        .context("vLLM prepare exceeded the lifecycle timeout")?
     }
 
     /// Trigger vLLM restore and wait until the server is serving.
     pub async fn restore(&mut self, limit: Duration) -> Result<()> {
-        match self {
-            Self::Grpc(control) => control.restore().await?,
-            Self::Http(control) => control.restore().await?,
-        }
-        self.wait_for(Lifecycle::Running, limit).await
+        tokio::time::timeout(limit, async {
+            match self {
+                Self::Grpc(control) => control.restore().await?,
+                Self::Http(control) => control.restore(limit).await?,
+            }
+            self.wait_for(Lifecycle::Running, limit).await
+        })
+        .await
+        .context("vLLM restore exceeded the lifecycle timeout")?
     }
 
     async fn wait_for(&mut self, wanted: Lifecycle, limit: Duration) -> Result<()> {
         let deadline = Instant::now() + limit;
         loop {
-            let state = self.state().await?;
+            let state = match self {
+                Self::Grpc(control) => control.state().await?,
+                Self::Http(control) => control.state_with_timeout(limit).await?,
+            };
             if state == wanted {
                 return Ok(());
             }

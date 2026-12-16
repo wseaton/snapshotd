@@ -125,12 +125,27 @@ Use a new rollout revision to capture changed inputs.
 
 Checkpointable pod templates must set `automountServiceAccountToken: false` and
 `enableServiceLinks: false`. Dynamic environment/downward-API projections and rotating tokens
-are refused. This release supports one application container per pod; init containers are
+are refused, except for the explicit runtime identity directory below. This release supports one application container per pod; init containers are
 included in the fingerprint. ConfigMap and Secret references must resolve to objects with
 `immutable: true`; their contents and UID are hashed, while raw values are never written to
 the manifest. Bind `snapshotd-immutable-input-reader` in the workload namespace only if needed,
 or grant `get` on specific ConfigMap/Secret names with a custom Role. The node's default role
 does not grant Secret access.
+
+ModelExpress can opt into fresh destination identity with the pod annotation
+`snapshot.llm-d.ai/runtime-identity-volume: podinfo`. The named volume must be a
+standalone `downwardAPI` volume containing exactly `name` → `metadata.name`,
+`namespace` → `metadata.namespace`, and `uid` → `metadata.uid`, with default mode
+`0644` or `0444`. Mount it once, read-only at `/run/snapshotd/podinfo`, without
+`subPath` or `subPathExpr`; init containers must not consume it. Set the patched
+ModelExpress client's `MX_POD_INFO_DIR=/run/snapshotd/podinfo`.
+
+This opts the application into reopening these identity files after restore. The
+kubelet supplies destination values; snapshotd does not archive their contents.
+The complete projection and mount configuration remain fingerprinted. This exception
+does not permit identity in environment variables, labels/annotations projections,
+resource fields, or credentials. Applications that cache these values in memory
+need a restore hook before using this option.
 
 Set `snapshot.llm-d.ai/model-digest: sha256:<64 lowercase hex digits>` on the pod template to
 the content digest of its model artifact, or `none` when there are no external model artifacts.
@@ -309,6 +324,22 @@ Among equally near holders, one with a free lane goes first. What it does not do
 
 ## Store classes
 
+Encrypted restores need a temporary plaintext copy of the complete checkpoint.
+By default it lives on the workload's `/run/snapshotd/work` filesystem. For large
+models, set `--restore-scratch-dir=/restore-scratch` and mount a dedicated data-disk
+directory at that path in the daemon. Create the parent first, owned by the daemon
+and not writable by other users. Each restore gets a unique mode-0700 directory,
+injected read-only into the workload and removed after completion or failure.
+Cleanup waits for a running decrypt worker even if its async caller is cancelled.
+
+Set `--restore-scratch-min-free-gib` to retain filesystem headroom (default `0`).
+The preflight checks checkpoint size plus that headroom. Size scratch for concurrent
+restores as well as the encrypted store: scratch is outside store-class quotas,
+and a free-space preflight is not a concurrent reservation or filesystem quota.
+After an unclean daemon/node exit, private `plain-*` directories may remain; remove
+them only when no restore is active. Do not place large plaintext scratch copies
+on a small kubelet root disk or memory-backed volume.
+
 A pod names a class with the annotation `snapshot.llm-d.ai/class` (default `default`). It is part
 of the template, so part of the revision. A class the node lacks means cold boot, no checkpoint.
 
@@ -425,3 +456,34 @@ carried as `patches/vllm/0002`. Examples:
   `VLLM_NIXL_SIDE_CHANNEL_HOST` must be the pod IP, not a name.
 
 All runs so far used `UCX_TLS=tcp,cuda_copy`, so they say nothing about disaggregation cost.
+
+### Disk-backed compilation caches
+
+Use a disk-backed `emptyDir` at `/var/cache/vllm` for vLLM, Triton, CUDA,
+FlashInfer and other compilation caches. Set the node daemon's
+`--cache-dir=/var/cache/vllm` (`SNAPSHOTD_CACHE_DIR`) to preserve that mount.
+The mount must be writable, use the entire emptyDir, have no aliases or nested
+mounts, and not be shared with a running sidecar. PVCs and host paths remain
+ineligible for writable cache preservation.
+
+After CRIU stops the source, snapshotd archives the cache within the checkpoint
+byte budget. Before CRIU restore, it replaces the destination cache from that
+archive, retaining file ownership, modes, timestamps, symlinks and empty
+directories. The archive is encrypted with the checkpoint and transferred with
+it to peers. The configured cache path participates in the immutable workload
+fingerprint; checkpoints made without it cannot silently satisfy cache-enabled
+restores. GNU tar is included in daemon images.
+
+Keep `/dev/shm` for actual shared memory, including CPU KV tiers. Compilation
+caches do not need tmpfs or a persistent volume for checkpoint-based reuse.
+
+### Non-root runtime files
+
+Shared-memory files and the server log are saved in an encrypted `runtime.tar`
+archive. This retains file ownership, permissions, timestamps, links and the
+sticky mode of `/dev/shm` through encryption and peer transfer. Restoring the log
+replaces its inode before CRIU reopens descriptors; it does not use `O_CREAT` on
+another UID's existing file in a sticky directory. The runtime archive format is
+part of the workload fingerprint, so older file-only checkpoints are recaptured.
+The CPU E2E workload runs as UID/GID 2000 and checks both source and replacement
+restore, writable shared memory, and log ownership.

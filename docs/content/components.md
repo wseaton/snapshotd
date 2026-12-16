@@ -85,7 +85,9 @@ shard GPU to GPU over NIXL instead of reading files.
 On restore, vLLM's weight reload goes through ModelExpress, so a restored replica gets its weights
 from a serving one: 64 GB per worker in 1.8 s for DeepSeek-V4.1-Flash. The client is patched to
 read its pod identity from a downward API volume, because a restored process keeps the environment
-of the pod it was checkpointed in.
+of the pod it was checkpointed in. Enable the narrowly scoped
+`runtime-identity-volume` contract described in [Running](../running/) and set
+`MX_POD_INFO_DIR=/run/snapshotd/podinfo`; arbitrary downward API inputs remain refused.
 
 ## Kubernetes interfaces
 

@@ -288,6 +288,14 @@ async fn serve(
     let mut id = [0; 8];
     openssl::rand::rand_bytes(&mut id).context("draw an instance ID")?;
     let instance = hex::encode(id);
+    // Keep a real cache file open across CRIU capture. A replacement pod starts
+    // with an empty volume and must recover this file before the fd is restored.
+    let _cache_file = if let Ok(path) = std::env::var("SNAPSHOTD_E2E_CACHE_FILE") {
+        std::fs::write(&path, &instance)?;
+        Some(std::fs::File::open(path)?)
+    } else {
+        None
+    };
     let stand_in = Arc::new(StandIn::new(instance.clone(), prepared));
     let listener = TcpListener::bind(http_listen)
         .await

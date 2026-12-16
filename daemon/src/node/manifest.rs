@@ -78,6 +78,9 @@ pub struct Manifest {
     /// at rest, or `None` when stored in plaintext.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption_key_id: Option<String>,
+    /// Pod-private compilation-cache mount included in this checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<String>,
 }
 
 pub const NO_IMAGE_ID: &str = "it records no image id";
@@ -252,6 +255,7 @@ mod tests {
             address: "10.0.2.165".parse().unwrap(),
             environment: Some(environment()),
             encryption_key_id: None,
+            cache_dir: None,
         }
     }
 
