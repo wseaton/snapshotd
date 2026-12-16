@@ -102,7 +102,8 @@ held unscheduled during capture, a volume every node mounts, and privileged work
 
 Checkpoint fingerprints require resolved image digests, immutable ConfigMaps/Secrets and an
 operator-declared immutable model digest. Model bytes are not rehashed: read-only mounts and
-admission-enforced artifact immutability are part of the deployment contract. Dynamic projections,
+admission-enforced artifact immutability are part of the deployment contract. Dynamic projections
+other than the explicit pod identity directory described in [Running](../running/),
 automounted ServiceAccount credentials and multiple application containers currently cold boot.
 Time-slice clients require TLS, audience-bound tokens, namespace-qualified job IDs and namespace
 metadata for status calls; older experimental clients need updating.

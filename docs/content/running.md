@@ -125,12 +125,27 @@ Use a new rollout revision to capture changed inputs.
 
 Checkpointable pod templates must set `automountServiceAccountToken: false` and
 `enableServiceLinks: false`. Dynamic environment/downward-API projections and rotating tokens
-are refused. This release supports one application container per pod; init containers are
+are refused, except for the explicit runtime identity directory below. This release supports one application container per pod; init containers are
 included in the fingerprint. ConfigMap and Secret references must resolve to objects with
 `immutable: true`; their contents and UID are hashed, while raw values are never written to
 the manifest. Bind `snapshotd-immutable-input-reader` in the workload namespace only if needed,
 or grant `get` on specific ConfigMap/Secret names with a custom Role. The node's default role
 does not grant Secret access.
+
+ModelExpress can opt into fresh destination identity with the pod annotation
+`snapshot.llm-d.ai/runtime-identity-volume: podinfo`. The named volume must be a
+standalone `downwardAPI` volume containing exactly `name` → `metadata.name`,
+`namespace` → `metadata.namespace`, and `uid` → `metadata.uid`, with default mode
+`0644` or `0444`. Mount it once, read-only at `/run/snapshotd/podinfo`, without
+`subPath` or `subPathExpr`; init containers must not consume it. Set the patched
+ModelExpress client's `MX_POD_INFO_DIR=/run/snapshotd/podinfo`.
+
+This opts the application into reopening these identity files after restore. The
+kubelet supplies destination values; snapshotd does not archive their contents.
+The complete projection and mount configuration remain fingerprinted. This exception
+does not permit identity in environment variables, labels/annotations projections,
+resource fields, or credentials. Applications that cache these values in memory
+need a restore hook before using this option.
 
 Set `snapshot.llm-d.ai/model-digest: sha256:<64 lowercase hex digits>` on the pod template to
 the content digest of its model artifact, or `none` when there are no external model artifacts.
