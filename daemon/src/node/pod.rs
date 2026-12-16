@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use tokio::process::Command;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -13,23 +13,39 @@ use crate::cuda::{self, Driver, Gpu, GpuMap, GpuUuid};
 use crate::cuinterpose::{self, SharedMemory};
 use crate::encrypt::{self, StoreKey};
 use crate::metrics::Metrics;
-use crate::node::criu;
 use crate::node::environment::Environment;
 use crate::node::layout::{CUINTERPOSE, IMAGE, TOOLS, WORK};
 use crate::node::manifest::{ImageId, Manifest};
-use crate::node::process::{self, HostPid, PodPid, blocking, copy_tree, copy_tree_bounded};
+use crate::node::process::{self, HostPid, PodPid, blocking};
 use crate::node::report::{self, gib, plain, seconds};
+use crate::node::scratch::{self, PlainDirectory};
 use crate::node::shim::ShimClient;
 use crate::node::step::{self, Step};
+use crate::node::{cache, criu, runtime_files};
 use crate::store::{Attestation, Class, RESTORE_LOG_TAIL, RevisionKey, directory_bytes};
 use crate::vllm::{Control, Endpoint, PauseMode};
 use snapshotd_shim::SERVER_LOG;
 
 #[derive(Clone, clap::Args)]
 pub struct Options {
+    /// Workload compilation-cache mount to preserve; must be a private emptyDir.
+    #[arg(long, env = "SNAPSHOTD_CACHE_DIR")]
+    cache_dir: Option<String>,
     /// Directory holding criu, its lib/ and its criu-plugins/.
     #[arg(long, env = "SNAPSHOTD_TOOLS_DIR")]
     pub tools_dir: PathBuf,
+    /// Existing private host directory for decrypted restore images. When omitted,
+    /// use the workload's /run/snapshotd/work filesystem. Mounts into the workload
+    /// read-only; must be on a disk sized for a complete plaintext checkpoint.
+    #[arg(long, env = "SNAPSHOTD_RESTORE_SCRATCH_DIR")]
+    restore_scratch_dir: Option<PathBuf>,
+    /// Free GiB to retain on the decrypted restore scratch filesystem.
+    #[arg(
+        long,
+        env = "SNAPSHOTD_RESTORE_SCRATCH_MIN_FREE_GIB",
+        default_value_t = 0
+    )]
+    restore_scratch_min_free_gib: u64,
     /// Seconds vLLM may take to prepare for a checkpoint, or to come back
     /// from one.
     #[arg(long, env = "SNAPSHOTD_LIFECYCLE_TIMEOUT_S", default_value_t = 900)]
@@ -105,6 +121,10 @@ impl Pod {
             gpus,
             visible,
         })
+    }
+
+    pub fn cache_dir(&self) -> Option<&str> {
+        self.options.cache_dir.as_deref()
     }
 
     pub fn init(&self) -> HostPid {
@@ -258,9 +278,15 @@ impl Pod {
             let class_owned = class.clone();
             let rev_owned = revision.clone();
             let budget = blocking(move || class_owned.available_budget(&rev_owned)).await?;
-            copy_tree_bounded(&self.init.root("/dev/shm"), &image.join("shm"), budget).await?;
-            fs::copy(self.init.root(SERVER_LOG), image.join("server.log"))
-                .context("copy the server's log")?;
+            runtime_files::capture(&self.init.root("/"), &image.join("runtime.tar"), budget)
+                .await?;
+            if let Some(path) = self.cache_dir() {
+                let source = cache::directory(self.init, path)?;
+                let class_owned = class.clone();
+                let rev_owned = revision.clone();
+                let budget = blocking(move || class_owned.available_budget(&rev_owned)).await?;
+                cache::capture(&source, &image.join("cache.tar"), budget).await?;
+            }
             fs::copy(&log, image.join("dump.log")).context("copy CRIU's log")?;
             Ok(())
         })
@@ -273,6 +299,7 @@ impl Pod {
             address: self.address(),
             environment: Some(identity.environment.clone()),
             encryption_key_id: None,
+            cache_dir: self.options.cache_dir.clone(),
         }
         .save(image)?;
         info!(
@@ -299,51 +326,73 @@ impl Pod {
         store_key: Option<&Arc<StoreKey>>,
         metrics: &Metrics,
     ) -> Result<PodPid> {
-        struct PlainDirGuard(Option<PathBuf>);
-        impl Drop for PlainDirGuard {
-            fn drop(&mut self) {
-                if let Some(dir) = self.0.take()
-                    && let Err(error) = fs::remove_dir_all(&dir)
-                {
-                    warn!(
-                        dir = %dir.display(),
-                        %error,
-                        "could not remove decrypted restore staging directory"
-                    );
-                }
-            }
-        }
-
         let started = Instant::now();
         let manifest = Manifest::load(image)?;
+        ensure!(
+            manifest.cache_dir.as_deref() == self.cache_dir(),
+            "checkpoint cache directory differs from daemon configuration"
+        );
         fs::create_dir_all(self.init.root(WORK)).context("create the work directory")?;
-        let mut _plain_guard = PlainDirGuard(None);
+        let mut _plain_guard = None;
         let (active_image, criu_img_dir) = if manifest.encryption_key_id.is_some() {
             let key = Arc::clone(store_key.ok_or_else(|| {
                 anyhow!("checkpoint is encrypted but no store key is configured")
             })?);
-            let plain_host = self.init.root(&format!("{WORK}/plain"));
-            let _ = fs::remove_dir_all(&plain_host);
-            _plain_guard.0 = Some(plain_host.clone());
+            let parent = self
+                .options
+                .restore_scratch_dir
+                .clone()
+                .unwrap_or_else(|| self.init.root(WORK));
+            let guard = Arc::new(PlainDirectory::create(&parent)?);
+            let plain_host = guard.path().to_path_buf();
+            _plain_guard = Some(Arc::clone(&guard));
             let src = image.to_path_buf();
             let dst = plain_host.clone();
+            let reserve = self
+                .options
+                .restore_scratch_min_free_gib
+                .saturating_mul(1 << 30);
             step::run_observed(
                 Step::CriuRestore,
                 metrics,
-                blocking(move || encrypt::unseal_dir(&src, &dst, &key)),
+                blocking(move || {
+                    // Keep cleanup alive through a cancelled async caller: a blocking
+                    // decrypt worker must not recreate plaintext after guard removal.
+                    let _worker_guard = guard;
+                    let needed = scratch::image_bytes(&src)?
+                        .checked_add(reserve)
+                        .context("restore scratch size overflow")?;
+                    crate::store::ensure_room(&parent, needed)?;
+                    encrypt::unseal_dir(&src, &dst, &key)
+                }),
             )
             .await?;
-            (plain_host, format!("{WORK}/plain/img"))
+            let criu_path = if self.options.restore_scratch_dir.is_some() {
+                format!("{IMAGE}/img")
+            } else {
+                // This path is already in the workload's own mount namespace.
+                // open_tree cannot clone an overlay subtree through /proc/PID/root.
+                format!(
+                    "{WORK}/{}/img",
+                    plain_host
+                        .file_name()
+                        .context("scratch name")?
+                        .to_string_lossy()
+                )
+            };
+            (plain_host, criu_path)
         } else {
             (image.to_path_buf(), format!("{IMAGE}/img"))
         };
         step::run_observed(Step::CopySharedMemoryIn, metrics, async {
-            let shm = active_image.join("shm");
-            if shm.is_dir() {
-                copy_tree(&shm, &self.init.root("/dev/shm")).await?;
+            if let Some(path) = self.cache_dir() {
+                let destination = cache::directory(self.init, path)?;
+                let source = active_image.join("cache.tar");
+                ensure!(source.is_file(), "checkpoint compilation cache is missing");
+                cache::clear(&destination)?;
+                cache::restore(&source, &destination).await?;
             }
-            fs::copy(active_image.join("server.log"), self.init.root(SERVER_LOG))
-                .context("put the server's log back")?;
+            runtime_files::restore(&active_image.join("runtime.tar"), &self.init.root("/")).await?;
             Ok(())
         })
         .await?;
@@ -375,8 +424,8 @@ impl Pod {
             "move the pod's PID counter",
         )
         .await?;
-        if manifest.encryption_key_id.is_none() {
-            self.mount(image, IMAGE).await?;
+        if manifest.encryption_key_id.is_none() || self.options.restore_scratch_dir.is_some() {
+            self.mount(&active_image, IMAGE).await?;
         }
         step::run_observed(
             Step::CriuRestore,

@@ -100,7 +100,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
         https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm \
     && dnf install -y --setopt=install_weak_deps=False \
         libbsd libcap libnet libnl3 protobuf-c gnutls nftables libuuid libselinux \
-        util-linux openssl-libs \
+        util-linux openssl-libs tar \
     && dnf clean all
 COPY --from=criu /src/criu/criu/criu /opt/tools/criu
 COPY --from=plain /src/daemon/target/release/snapshotd /src/daemon/target/release/snapshotd-shim /usr/local/bin/
@@ -119,7 +119,7 @@ RUN ARCH=$(uname -m) && dnf install -y --setopt=install_weak_deps=False \
         --nogpgcheck \
         rdma-core libibverbs libibverbs-utils librdmacm libibumad infiniband-diags \
         numactl-libs hwloc-libs \
-        libaio liburing libstdc++ python3 util-linux procps-ng findutils which openssl openssl-libs \
+        libaio liburing libstdc++ python3 util-linux procps-ng findutils which openssl openssl-libs tar \
     && dnf clean all
 COPY --from=nixl /usr/local /usr/local
 COPY --from=nixl /etc/ld.so.conf.d/nixl.conf /etc/ld.so.conf.d/nixl.conf

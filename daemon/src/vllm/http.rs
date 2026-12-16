@@ -101,16 +101,21 @@ impl Control {
     }
 
     pub async fn state(&mut self) -> Result<Lifecycle> {
-        self.call(Method::GET, "/checkpoint/status", status).await
+        self.state_with_timeout(REQUEST_TIMEOUT).await
     }
 
-    pub async fn prepare(&mut self, mode: PauseMode) -> Result<()> {
+    pub async fn state_with_timeout(&mut self, limit: Duration) -> Result<Lifecycle> {
+        self.call(Method::GET, "/checkpoint/status", limit, status)
+            .await
+    }
+
+    pub async fn prepare(&mut self, mode: PauseMode, limit: Duration) -> Result<()> {
         let path = format!("/checkpoint/prepare?mode={}", mode.name());
-        self.call(Method::POST, &path, started).await
+        self.call(Method::POST, &path, limit, started).await
     }
 
-    pub async fn restore(&mut self) -> Result<()> {
-        self.call(Method::POST, "/checkpoint/restore", started)
+    pub async fn restore(&mut self, limit: Duration) -> Result<()> {
+        self.call(Method::POST, "/checkpoint/restore", limit, started)
             .await
     }
 
@@ -118,11 +123,12 @@ impl Control {
         &self,
         method: Method,
         path: &str,
+        limit: Duration,
         answer: impl FnOnce(StatusCode, &[u8]) -> Result<T>,
     ) -> Result<T> {
-        let exchanged = timeout(REQUEST_TIMEOUT, self.exchange(method.clone(), path))
+        let exchanged = timeout(limit, self.exchange(method.clone(), path))
             .await
-            .unwrap_or_else(|_| Err(anyhow!("no answer within {REQUEST_TIMEOUT:?}")));
+            .unwrap_or_else(|_| Err(anyhow!("no answer within {limit:?}")));
         exchanged
             .and_then(|(code, body)| answer(code, &body))
             .with_context(|| format!("{method} {path} at {}", self.address))
@@ -368,6 +374,7 @@ mod tests {
         state: Mutex<&'static str>,
         refusal: Option<&'static str>,
         asked: Mutex<Vec<String>>,
+        post_delay: Duration,
     }
 
     impl Server {
@@ -418,7 +425,12 @@ mod tests {
             tokio::spawn(async move {
                 let service = service_fn(move |request| {
                     let server = Arc::clone(&server);
-                    async move { Ok::<_, Infallible>(server.answer(&request)) }
+                    async move {
+                        if request.method() == Method::POST {
+                            tokio::time::sleep(server.post_delay).await;
+                        }
+                        Ok::<_, Infallible>(server.answer(&request))
+                    }
                 });
                 hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
@@ -432,6 +444,7 @@ mod tests {
             state: Mutex::new(state),
             refusal,
             asked: Mutex::new(Vec::new()),
+            post_delay: Duration::ZERO,
         })
     }
 
@@ -469,6 +482,26 @@ mod tests {
                 "GET /checkpoint/status",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn slow_lifecycle_posts_use_the_total_lifecycle_budget() {
+        let mut server = server("running", None);
+        Arc::get_mut(&mut server).unwrap().post_delay = Duration::from_secs(31);
+        let endpoint = started_server(&server).await;
+        let mut control = Control::connect(endpoint).await.unwrap();
+        // Large CPU/P2P teardown can block the POST beyond the ordinary
+        // 30-second status timeout, even though the endpoint is healthy.
+        control
+            .prepare(PauseMode::Wait, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(control.state().await.unwrap(), Lifecycle::Prepared);
+        // A short configured budget must also bound the POST itself, rather
+        // than starting only once the POST returns and polling begins.
+        let start = tokio::time::Instant::now();
+        assert!(control.restore(Duration::from_millis(50)).await.is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]

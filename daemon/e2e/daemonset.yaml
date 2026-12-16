@@ -10,7 +10,10 @@ spec:
       initContainers:
         - name: tools
           imagePullPolicy: Never
-          command: [cp, -a, /opt/tools/., /tools/]
+          command: [sh, -ec, "cp -a /opt/tools/. /tools/; chmod 700 /restore-scratch"]
+          volumeMounts:
+            - name: restore-scratch
+              mountPath: /restore-scratch
       containers:
         - name: snapshotd
           imagePullPolicy: Never
@@ -19,6 +22,8 @@ spec:
             - --tools-dir=/tools
             - --min-free-gib=1
             - --max-checkpoint-gib=1
+            - --restore-scratch-dir=/restore-scratch
+            - --cache-dir=/var/cache/vllm
           env:
             - name: SNAPSHOTD_CLASSES_FILE
               value: /etc/snapshotd/classes/classes.json
@@ -29,7 +34,11 @@ spec:
               mountPath: /etc/snapshotd/classes
             - name: scratch
               mountPath: /stores/scratch
+            - name: restore-scratch
+              mountPath: /restore-scratch
       volumes:
+        - name: restore-scratch
+          emptyDir: {}
         - name: classes
           configMap:
             name: snapshotd-classes
